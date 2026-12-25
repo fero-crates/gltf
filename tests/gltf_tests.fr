@@ -1,0 +1,783 @@
+//! Comprehensive integration tests for the `gltf` crate.
+
+use base64::prelude::*;
+use gltf::{
+    AlphaMode, AnimOutputs, AnimProperty, GlbBuilder, GltfAnimChannel, GltfAnimSampler,
+    GltfAnimation, GltfDocument, GltfError, GltfImage, GltfMaterial, GltfMesh, GltfNode,
+    GltfPrimitive, GltfSkin, Interpolation, PrimitiveMode, load_file, load_glb, load_gltf_slice,
+    write_glb,
+};
+use image::{ColorType, Image, ImageFormat};
+use math::{Mat4, Quat, Vec3};
+
+#[test]
+fn glb_roundtrip_full_mesh_and_write_glb() {
+    let prim = GltfPrimitive {
+        positions: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 4],
+        tangents: vec![[1.0, 0.0, 0.0, 1.0]; 4],
+        uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        colors: vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 0.5],
+        ],
+        joints: vec![[0, 1, 0, 0], [0, 1, 2, 0], [1, 2, 0, 0], [2, 0, 0, 0]],
+        weights: vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.25, 0.25, 0.0],
+            [0.4, 0.6, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: Some(0),
+        mode: PrimitiveMode::Triangles,
+    };
+
+    let mut builder = GlbBuilder::new();
+    builder.add_material(GltfMaterial {
+        name: Some("QuadMat".to_string()),
+        base_color_factor: [0.9, 0.8, 0.7, 1.0],
+        metallic_factor: 0.25,
+        roughness_factor: 0.6,
+        ..GltfMaterial::default()
+    });
+    let mesh_idx = builder.add_primitive_mesh(Some("Quad".to_string()), prim.clone());
+    builder.add_node(GltfNode {
+        name: Some("QuadNode".to_string()),
+        mesh: Some(mesh_idx),
+        ..GltfNode::default()
+    });
+
+    let glb = builder.build().unwrap();
+    assert_eq!(&glb[0..4], b"glTF");
+    assert_eq!(u32::from_le_bytes([glb[4], glb[5], glb[6], glb[7]]), 2);
+    assert_eq!(
+        u32::from_le_bytes([glb[8], glb[9], glb[10], glb[11]]) as usize,
+        glb.len()
+    );
+    assert_eq!(glb.len() % 4, 0);
+
+    let doc = load_glb(&glb).unwrap();
+    assert_eq!(doc.meshes.len(), 1);
+    assert_eq!(doc.meshes[0].name.as_deref(), Some("Quad"));
+    assert_eq!(doc.meshes[0].primitives[0], prim);
+    assert_eq!(doc.materials.len(), 1);
+    assert_eq!(doc.materials[0].name.as_deref(), Some("QuadMat"));
+    assert_eq!(doc.nodes.len(), 1);
+    assert_eq!(doc.scenes.len(), 1);
+    assert_eq!(doc.default_scene, Some(0));
+
+    // Re-serialize using both write_glb and GltfDocument::to_glb / from_glb.
+    let glb2 = write_glb(&doc).unwrap();
+    let doc2 = load_glb(&glb2).unwrap();
+    assert_eq!(doc, doc2);
+
+    let glb3 = doc.to_glb().unwrap();
+    let doc3 = GltfDocument::from_glb(&glb3).unwrap();
+    assert_eq!(doc, doc3);
+}
+
+#[test]
+fn multi_material_pbr_and_embedded_png_webp_textures() {
+    // 2x2 RGBA8 albedo texture
+    let albedo_rgba: Vec<u8> = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, // row 0
+        0, 0, 255, 128, 255, 255, 0, 255, // row 1
+    ];
+    // 2x2 RGBA8 metallic-roughness texture
+    let mr_rgba: Vec<u8> = vec![
+        0, 128, 255, 255, 0, 64, 200, 255, // row 0
+        0, 255, 0, 255, 0, 32, 16, 255, // row 1
+    ];
+    // 2x2 WebP normal texture embedded as raw bytes
+    let normal_img = Image::from_raw(
+        2,
+        2,
+        ColorType::Rgba8,
+        vec![
+            128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255,
+        ],
+    )
+    .unwrap();
+    let normal_webp = normal_img.encode(ImageFormat::WebP).unwrap();
+
+    let mut builder = GlbBuilder::new();
+    let tex_albedo = builder
+        .add_image_rgba(Some("albedo".to_string()), 2, 2, &albedo_rgba)
+        .unwrap();
+    let tex_mr = builder
+        .add_image_rgba(Some("mr".to_string()), 2, 2, &mr_rgba)
+        .unwrap();
+    let tex_normal = builder.add_image_bytes(Some("normal".to_string()), "image/webp", normal_webp);
+
+    let mat0 = builder.add_material(GltfMaterial {
+        name: Some("Metal".to_string()),
+        base_color_factor: [1.0, 0.9, 0.8, 1.0],
+        metallic_factor: 0.9,
+        roughness_factor: 0.2,
+        emissive_factor: [0.1, 0.2, 0.3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        normal_scale: 0.75,
+        occlusion_strength: 0.85,
+        base_color_tex: Some(tex_albedo),
+        metallic_roughness_tex: Some(tex_mr),
+        normal_tex: Some(tex_normal),
+        emissive_tex: Some(tex_albedo),
+        occlusion_tex: Some(tex_mr),
+    });
+
+    let mat1 = builder.add_material(GltfMaterial {
+        name: Some("Foliage".to_string()),
+        base_color_factor: [0.2, 0.8, 0.2, 0.9],
+        metallic_factor: 0.0,
+        roughness_factor: 0.8,
+        emissive_factor: [0.0, 0.0, 0.0],
+        alpha_mode: AlphaMode::Mask,
+        alpha_cutoff: 0.35,
+        double_sided: true,
+        base_color_tex: Some(tex_albedo),
+        ..GltfMaterial::default()
+    });
+
+    let mat2 = builder.add_material(GltfMaterial {
+        name: Some("Glass".to_string()),
+        base_color_factor: [0.9, 0.95, 1.0, 0.25],
+        metallic_factor: 0.0,
+        roughness_factor: 0.05,
+        alpha_mode: AlphaMode::Blend,
+        ..GltfMaterial::default()
+    });
+
+    builder.add_mesh(GltfMesh {
+        name: Some("MultiMat".to_string()),
+        primitives: vec![
+            GltfPrimitive {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                indices: vec![0, 1, 2],
+                material: Some(mat0),
+                ..GltfPrimitive::default()
+            },
+            GltfPrimitive {
+                positions: vec![[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+                indices: vec![0, 1, 2],
+                material: Some(mat1),
+                ..GltfPrimitive::default()
+            },
+            GltfPrimitive {
+                positions: vec![[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]],
+                indices: vec![0, 1, 2],
+                material: Some(mat2),
+                mode: PrimitiveMode::Lines,
+                ..GltfPrimitive::default()
+            },
+        ],
+    });
+
+    let glb = builder.build().unwrap();
+    let doc = load_glb(&glb).unwrap();
+
+    assert_eq!(doc.images.len(), 3);
+    assert_eq!(doc.images[tex_albedo].width, 2);
+    assert_eq!(doc.images[tex_albedo].height, 2);
+    assert_eq!(doc.images[tex_albedo].rgba, albedo_rgba);
+    assert_eq!(doc.images[tex_mr].rgba, mr_rgba);
+    assert_eq!(doc.images[tex_normal].width, 2);
+    assert_eq!(doc.images[tex_normal].height, 2);
+    assert_eq!(&doc.images[tex_normal].rgba[0..4], &[128, 128, 255, 255]);
+
+    assert_eq!(doc.materials.len(), 3);
+    let m0 = &doc.materials[0];
+    assert_eq!(m0.base_color_tex, Some(0));
+    assert_eq!(m0.metallic_roughness_tex, Some(1));
+    assert_eq!(m0.normal_tex, Some(2));
+    assert_eq!(m0.emissive_tex, Some(0));
+    assert_eq!(m0.occlusion_tex, Some(1));
+    assert!((m0.normal_scale - 0.75).abs() < 1e-6);
+    assert!((m0.occlusion_strength - 0.85).abs() < 1e-6);
+    assert_eq!(m0.emissive_factor, [0.1, 0.2, 0.3]);
+
+    let m1 = &doc.materials[1];
+    assert_eq!(m1.alpha_mode, AlphaMode::Mask);
+    assert!((m1.alpha_cutoff - 0.35).abs() < 1e-6);
+    assert!(m1.double_sided);
+
+    let m2 = &doc.materials[2];
+    assert_eq!(m2.alpha_mode, AlphaMode::Blend);
+
+    assert_eq!(doc.meshes[0].primitives.len(), 3);
+    assert_eq!(doc.meshes[0].primitives[0].material, Some(0));
+    assert_eq!(doc.meshes[0].primitives[1].material, Some(1));
+    assert_eq!(doc.meshes[0].primitives[2].material, Some(2));
+    assert_eq!(doc.meshes[0].primitives[2].mode, PrimitiveMode::Lines);
+}
+
+#[test]
+fn node_hierarchy_and_world_transforms() {
+    let mut builder = GlbBuilder::new();
+    let rot_y_90 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+
+    // Node 0: root translated by (10, 0, 0), rotated 90 deg around Y
+    builder.add_node(GltfNode {
+        name: Some("Root".to_string()),
+        children: vec![1, 3],
+        translation: [10.0, 0.0, 0.0],
+        rotation: rot_y_90.to_array(),
+        scale: [1.0, 1.0, 1.0],
+        ..GltfNode::default()
+    });
+    // Node 1: child translated by (0, 0, 2) and scaled by 2
+    builder.add_node(GltfNode {
+        name: Some("Mid".to_string()),
+        children: vec![2],
+        translation: [0.0, 0.0, 2.0],
+        scale: [2.0, 2.0, 2.0],
+        ..GltfNode::default()
+    });
+    // Node 2: leaf translated by (0, 3, 0)
+    builder.add_node(GltfNode {
+        name: Some("Leaf".to_string()),
+        translation: [0.0, 3.0, 0.0],
+        ..GltfNode::default()
+    });
+    // Node 3: child with explicit matrix
+    let explicit = Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0));
+    builder.add_node(GltfNode {
+        name: Some("MatrixChild".to_string()),
+        matrix: Some(explicit),
+        ..GltfNode::default()
+    });
+
+    let glb = builder.build().unwrap();
+    let doc = load_glb(&glb).unwrap();
+    let worlds = doc.world_transforms();
+    assert_eq!(worlds.len(), 4);
+
+    let w0 = Mat4::from_rotation_translation(rot_y_90, Vec3::new(10.0, 0.0, 0.0));
+    let l1 = Mat4::from_scale_rotation_translation(
+        Vec3::splat(2.0),
+        Quat::IDENTITY,
+        Vec3::new(0.0, 0.0, 2.0),
+    );
+    let l2 = Mat4::from_translation(Vec3::new(0.0, 3.0, 0.0));
+
+    assert!(worlds[0].abs_diff_eq(w0, 1e-5));
+    assert!(worlds[1].abs_diff_eq(w0 * l1, 1e-5));
+    assert!(worlds[2].abs_diff_eq(w0 * l1 * l2, 1e-5));
+    assert!(worlds[3].abs_diff_eq(w0 * explicit, 1e-5));
+
+    // Point (0,0,0) in leaf space:
+    // Leaf local (0,3,0) -> scaled by 2 -> (0,6,0) + (0,0,2) = (0,6,2)
+    // Rotated +90 deg around Y: (z, y, -x) = (2, 6, 0)
+    // Translated by (10, 0, 0): (12, 6, 0)
+    let leaf_origin = worlds[2].transform_point3(Vec3::ZERO);
+    assert!(leaf_origin.abs_diff_eq(Vec3::new(12.0, 6.0, 0.0), 1e-4));
+
+    // Verify cyclic hierarchy doesn't infinite-loop.
+    let cyclic = GltfDocument {
+        nodes: vec![
+            GltfNode {
+                children: vec![1],
+                translation: [1.0, 0.0, 0.0],
+                ..GltfNode::default()
+            },
+            GltfNode {
+                children: vec![0],
+                translation: [0.0, 2.0, 0.0],
+                ..GltfNode::default()
+            },
+        ],
+        ..GltfDocument::default()
+    };
+    let cw = cyclic.world_transforms();
+    assert_eq!(cw.len(), 2);
+}
+
+#[test]
+fn skinning_joints_weights_and_inverse_bind_matrices() {
+    let mut builder = GlbBuilder::new();
+
+    // Joint 0 (root bone), Joint 1 (child bone)
+    let j0 = builder.add_node(GltfNode {
+        name: Some("Hip".to_string()),
+        children: vec![1],
+        translation: [0.0, 1.0, 0.0],
+        ..GltfNode::default()
+    });
+    let j1 = builder.add_node(GltfNode {
+        name: Some("Spine".to_string()),
+        translation: [0.0, 2.0, 0.0],
+        ..GltfNode::default()
+    });
+
+    let ibm0 = Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0));
+    let ibm1 = Mat4::from_translation(Vec3::new(0.0, -3.0, 0.0));
+    let skin_idx = builder.add_skin(GltfSkin {
+        name: Some("Armature".to_string()),
+        joints: vec![j0, j1],
+        skeleton: Some(j0),
+        inverse_bind_matrices: vec![ibm0, ibm1],
+    });
+
+    let mesh_idx = builder.add_primitive_mesh(
+        Some("SkinnedMesh".to_string()),
+        GltfPrimitive {
+            positions: vec![[0.0, 1.0, 0.0], [0.0, 3.0, 0.0], [1.0, 2.0, 0.0]],
+            joints: vec![[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0]],
+            weights: vec![
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+            ],
+            indices: vec![0, 1, 2],
+            ..GltfPrimitive::default()
+        },
+    );
+
+    builder.add_node(GltfNode {
+        name: Some("Character".to_string()),
+        mesh: Some(mesh_idx),
+        skin: Some(skin_idx),
+        ..GltfNode::default()
+    });
+
+    let glb = builder.build().unwrap();
+    let doc = load_glb(&glb).unwrap();
+
+    assert_eq!(doc.skins.len(), 1);
+    let skin = &doc.skins[0];
+    assert_eq!(skin.name.as_deref(), Some("Armature"));
+    assert_eq!(skin.joints, vec![0, 1]);
+    assert_eq!(skin.skeleton, Some(0));
+    assert_eq!(skin.inverse_bind_matrices.len(), 2);
+    assert!(skin.inverse_bind_matrices[0].abs_diff_eq(ibm0, 1e-6));
+    assert!(skin.inverse_bind_matrices[1].abs_diff_eq(ibm1, 1e-6));
+
+    // At bind pose, world[joint] * ibm[joint] == IDENTITY!
+    let worlds = doc.world_transforms();
+    for (k, &joint_node) in skin.joints.iter().enumerate() {
+        let joint_mat = worlds[joint_node] * skin.inverse_bind_matrices[k];
+        assert!(joint_mat.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+    }
+
+    let prim = &doc.meshes[0].primitives[0];
+    assert_eq!(prim.joints, vec![[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0]]);
+    assert_eq!(
+        prim.weights,
+        vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+        ]
+    );
+}
+
+#[test]
+fn animation_step_linear_and_cubicspline() {
+    let mut builder = GlbBuilder::new();
+    let node_idx = builder.add_node(GltfNode {
+        name: Some("Animated".to_string()),
+        ..GltfNode::default()
+    });
+
+    let q0 = Quat::IDENTITY;
+    let q1 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+
+    let anim = GltfAnimation {
+        name: Some("Walk".to_string()),
+        samplers: vec![
+            // Sampler 0: Step translation
+            GltfAnimSampler {
+                interpolation: Interpolation::Step,
+                inputs: vec![0.0, 1.0, 2.0],
+                outputs: AnimOutputs::Vec3(vec![
+                    [0.0, 0.0, 0.0],
+                    [5.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0],
+                ]),
+            },
+            // Sampler 1: Linear rotation
+            GltfAnimSampler {
+                interpolation: Interpolation::Linear,
+                inputs: vec![0.0, 1.0],
+                outputs: AnimOutputs::Quat(vec![q0.to_array(), q1.to_array()]),
+            },
+            // Sampler 2: CubicSpline scale (in_tan, value, out_tan per keyframe)
+            GltfAnimSampler {
+                interpolation: Interpolation::CubicSpline,
+                inputs: vec![0.0, 2.0],
+                outputs: AnimOutputs::Vec3(vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [3.0, 3.0, 3.0],
+                    [0.0, 0.0, 0.0],
+                ]),
+            },
+        ],
+        channels: vec![
+            GltfAnimChannel {
+                sampler: 0,
+                target_node: node_idx,
+                property: AnimProperty::Translation,
+            },
+            GltfAnimChannel {
+                sampler: 1,
+                target_node: node_idx,
+                property: AnimProperty::Rotation,
+            },
+            GltfAnimChannel {
+                sampler: 2,
+                target_node: node_idx,
+                property: AnimProperty::Scale,
+            },
+        ],
+    };
+    builder.add_animation(anim);
+
+    let glb = builder.build().unwrap();
+    let doc = load_glb(&glb).unwrap();
+
+    assert_eq!(doc.animations.len(), 1);
+    let a = &doc.animations[0];
+    assert_eq!(a.name.as_deref(), Some("Walk"));
+    assert!((a.duration() - 2.0).abs() < 1e-6);
+    assert_eq!(a.channels.len(), 3);
+    assert_eq!(a.samplers.len(), 3);
+
+    // Step holds left keyframe until next keyframe
+    assert_eq!(a.samplers[0].interpolation, Interpolation::Step);
+    assert_eq!(a.samplers[0].sample_vec3(0.5), Some([0.0, 0.0, 0.0]));
+    assert_eq!(a.samplers[0].sample_vec3(1.5), Some([5.0, 0.0, 0.0]));
+    assert_eq!(a.samplers[0].sample_vec3(3.0), Some([10.0, 0.0, 0.0]));
+
+    // Linear rotation slerp at midpoint = 45 degrees around Y
+    let mid_q = a.samplers[1].sample_quat(0.5).unwrap();
+    let expected_q = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    assert!(mid_q.abs_diff_eq(expected_q, 1e-5));
+
+    // CubicSpline with zero tangents at midpoint s=0.5: (2*0.125 - 3*0.25 + 1)*1 + (-0.25 + 0.75)*3
+    // = 0.5*1 + 0.5*3 = 2.0
+    assert_eq!(a.samplers[2].interpolation, Interpolation::CubicSpline);
+    let mid_s = a.samplers[2].sample_vec3(1.0).unwrap();
+    assert!((mid_s[0] - 2.0).abs() < 1e-5);
+    assert!((mid_s[1] - 2.0).abs() < 1e-5);
+    assert!((mid_s[2] - 2.0).abs() < 1e-5);
+
+    // CubicSpline quaternion sampler evaluation
+    let cubic_rot = GltfAnimSampler {
+        interpolation: Interpolation::CubicSpline,
+        inputs: vec![0.0, 1.0],
+        outputs: AnimOutputs::Quat(
+            vec![
+            [0.0, 0.0, 0.0, 0.0],
+            q0.to_array(),
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            q1.to_array(),
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        ),
+    };
+    let cq_mid = cubic_rot.sample_quat(0.5).unwrap();
+    assert!(cq_mid.is_normalized());
+    assert!(cq_mid.abs_diff_eq(expected_q, 1e-4));
+}
+
+#[test]
+fn accessor_decoding_all_component_types_stride_normalized_and_sparse() {
+    // Build a binary buffer with:
+    // 0..32: interleaved stride-16 vertices (2 verts):
+    //   offset 0: POSITION as normalized i16 VEC3 (6 bytes) + 2 bytes pad
+    //   offset 8: TEXCOORD_0 as normalized u16 VEC2 (4 bytes)
+    //   offset 12: COLOR_0 as normalized u8 VEC3 (3 bytes) + 1 byte pad
+    // 32..36: JOINTS_0 as u8 VEC4 x 1 (Wait: 2 verts -> 8 bytes: 32..40)
+    // 40..48: WEIGHTS_0 as normalized u8 VEC4 x 2 (8 bytes)
+    // 48..52: indices as u8 SCALAR x 3 (3 bytes + 1 pad)
+    // 52..56: sparse index (u16: [1]) + 2 pad
+    // 56..68: sparse value (f32 VEC3: [9.0, 8.0, 7.0])
+    // 68..74: NORMAL as normalized i8 VEC3 x 2 (6 bytes)
+    let mut bin: Vec<u8> = Vec::new();
+
+    // Vertex 0 (16 bytes)
+    bin.extend_from_slice(&32767i16.to_le_bytes()); // x = 1.0
+    bin.extend_from_slice(&(-32768i16).to_le_bytes()); // y = -1.0 (clamped)
+    bin.extend_from_slice(&0i16.to_le_bytes()); // z = 0.0
+    bin.extend_from_slice(&[0, 0]); // pad
+    bin.extend_from_slice(&0u16.to_le_bytes()); // u = 0.0
+    bin.extend_from_slice(&65535u16.to_le_bytes()); // v = 1.0
+    bin.extend_from_slice(&[255u8, 0, 128, 0]); // RGB + pad
+
+    // Vertex 1 (16 bytes)
+    bin.extend_from_slice(&0i16.to_le_bytes());
+    bin.extend_from_slice(&32767i16.to_le_bytes());
+    bin.extend_from_slice(&(-32767i16).to_le_bytes());
+    bin.extend_from_slice(&[0, 0]);
+    bin.extend_from_slice(&32767u16.to_le_bytes());
+    bin.extend_from_slice(&0u16.to_le_bytes());
+    bin.extend_from_slice(&[0u8, 255, 0, 0]);
+
+    assert_eq!(bin.len(), 32);
+    // JOINTS_0 u8 VEC4 x 2 (32..40)
+    bin.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    // WEIGHTS_0 normalized u8 VEC4 x 2 (40..48)
+    bin.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
+    // Indices u8 SCALAR x 3 (48..51) + 1 pad
+    bin.extend_from_slice(&[0, 1, 0, 0]);
+    // Sparse indices u16 x 1 (52..54) + 2 pad
+    bin.extend_from_slice(&1u16.to_le_bytes());
+    bin.extend_from_slice(&[0, 0]);
+    // Sparse value f32 VEC3 x 1 (56..68)
+    bin.extend_from_slice(&9.0f32.to_le_bytes());
+    bin.extend_from_slice(&8.0f32.to_le_bytes());
+    bin.extend_from_slice(&7.0f32.to_le_bytes());
+    // NORMAL normalized i8 VEC3 x 2 (68..74)
+    bin.extend_from_slice(&[127u8, 0, 0, (-128i8) as u8, 127u8, 0]);
+
+    let b64 = BASE64_STANDARD.encode(&bin);
+    let data_uri = format!("data:application/octet-stream;base64,{}", b64);
+
+    // Embedded 1x1 PNG data URI
+    let px = Image::from_raw(1, 1, ColorType::Rgba8, vec![42, 84, 126, 255]).unwrap();
+    let png_b64 = BASE64_STANDARD.encode(&px.encode(ImageFormat::Png).unwrap());
+    let img_uri = format!("data:image/png;base64,{}", png_b64);
+
+    let gltf_json = format!(
+        r#"{{
+          "asset": {{ "version": "2.0" }},
+          "buffers": [{{ "uri": "{}", "byteLength": {} }}],
+          "bufferViews": [
+            {{ "buffer": 0, "byteOffset": 0, "byteLength": 32, "byteStride": 16 }},
+            {{ "buffer": 0, "byteOffset": 32, "byteLength": 8 }},
+            {{ "buffer": 0, "byteOffset": 40, "byteLength": 8 }},
+            {{ "buffer": 0, "byteOffset": 48, "byteLength": 3 }},
+            {{ "buffer": 0, "byteOffset": 52, "byteLength": 2 }},
+            {{ "buffer": 0, "byteOffset": 56, "byteLength": 12 }},
+            {{ "buffer": 0, "byteOffset": 68, "byteLength": 6 }}
+          ],
+          "accessors": [
+            {{ "bufferView": 0, "byteOffset": 0, "componentType": 5122, "normalized": true, "count": 2, "type": "VEC3" }},
+            {{ "bufferView": 0, "byteOffset": 8, "componentType": 5123, "normalized": true, "count": 2, "type": "VEC2" }},
+            {{ "bufferView": 0, "byteOffset": 12, "componentType": 5121, "normalized": true, "count": 2, "type": "VEC3" }},
+            {{ "bufferView": 1, "componentType": 5121, "count": 2, "type": "VEC4" }},
+            {{ "bufferView": 2, "componentType": 5121, "normalized": true, "count": 2, "type": "VEC4" }},
+            {{ "bufferView": 3, "componentType": 5121, "count": 3, "type": "SCALAR" }},
+            {{
+              "componentType": 5126, "count": 2, "type": "VEC3",
+              "sparse": {{
+                "count": 1,
+                "indices": {{ "bufferView": 4, "componentType": 5123 }},
+                "values": {{ "bufferView": 5 }}
+              }}
+            }},
+            {{ "bufferView": 6, "componentType": 5120, "normalized": true, "count": 2, "type": "VEC3" }}
+          ],
+          "images": [{{ "uri": "{}" }}],
+          "textures": [{{ "source": 0 }}],
+          "materials": [{{ "pbrMetallicRoughness": {{ "baseColorTexture": {{ "index": 0 }} }} }}],
+          "meshes": [
+            {{
+              "primitives": [
+                {{
+                  "attributes": {{
+                    "POSITION": 0,
+                    "TEXCOORD_0": 1,
+                    "COLOR_0": 2,
+                    "JOINTS_0": 3,
+                    "WEIGHTS_0": 4,
+                    "NORMAL": 7
+                  }},
+                  "indices": 5,
+                  "material": 0
+                }},
+                {{
+                  "attributes": {{ "POSITION": 6 }}
+                }}
+              ]
+            }}
+          ],
+          "skins": [{{ "joints": [0] }}],
+          "nodes": [{{ "mesh": 0 }}]
+        }}"#,
+        data_uri,
+        bin.len(),
+        img_uri
+    );
+
+    let doc = load_gltf_slice(gltf_json.as_bytes()).unwrap();
+    let p0 = &doc.meshes[0].primitives[0];
+
+    // Normalized i16 positions
+    assert!((p0.positions[0][0] - 1.0).abs() < 1e-5);
+    assert!((p0.positions[0][1] - (-1.0)).abs() < 1e-5);
+    assert!((p0.positions[0][2] - 0.0).abs() < 1e-5);
+    assert!((p0.positions[1][1] - 1.0).abs() < 1e-5);
+    assert!((p0.positions[1][2] - (-1.0)).abs() < 1e-5);
+
+    // Normalized i8 normals (checking -128 clamps to -1.0)
+    assert!((p0.normals[0][0] - 1.0).abs() < 1e-5);
+    assert!((p0.normals[1][0] - (-1.0)).abs() < 1e-5);
+    assert!((p0.normals[1][1] - 1.0).abs() < 1e-5);
+
+    // Normalized u16 UVs
+    assert!((p0.uvs[0][0] - 0.0).abs() < 1e-5);
+    assert!((p0.uvs[0][1] - 1.0).abs() < 1e-5);
+    assert!((p0.uvs[1][0] - 0.5).abs() < 1e-4);
+
+    // Normalized u8 VEC3 COLOR_0 expanded to RGBA with w=1.0
+    assert!((p0.colors[0][0] - 1.0).abs() < 1e-5);
+    assert!((p0.colors[0][3] - 1.0).abs() < 1e-5);
+    assert!((p0.colors[1][1] - 1.0).abs() < 1e-5);
+
+    // u8 JOINTS_0 and normalized u8 WEIGHTS_0
+    assert_eq!(p0.joints[0], [1, 2, 3, 4]);
+    assert_eq!(p0.joints[1], [5, 6, 7, 8]);
+    assert!((p0.weights[0][0] - 1.0).abs() < 1e-5);
+    assert!((p0.weights[1][1] - 1.0).abs() < 1e-5);
+
+    // u8 indices
+    assert_eq!(p0.indices, vec![0, 1, 0]);
+
+    // Sparse accessor without base bufferView: element 0 = [0,0,0], element 1 = [9,8,7]
+    let p1 = &doc.meshes[0].primitives[1];
+    assert_eq!(p1.positions, vec![[0.0, 0.0, 0.0], [9.0, 8.0, 7.0]]);
+
+    // Embedded PNG data URI image
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(doc.images[0].rgba, vec![42, 84, 126, 255]);
+
+    // Skin without inverseBindMatrices defaults to identity
+    assert_eq!(doc.skins.len(), 1);
+    assert_eq!(doc.skins[0].inverse_bind_matrices, vec![Mat4::IDENTITY]);
+}
+
+#[test]
+fn load_file_external_gltf_and_glb() {
+    let dir = std::env::temp_dir().join("fero_gltf_test_external");
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Write external .bin (3 f32 VEC3 positions)
+    let mut bin = Vec::new();
+    for p in [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]] {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let bin_path = dir.join("mesh.bin");
+    std::fs::write(&bin_path, &bin).unwrap();
+
+    // 2. Write external .png
+    let img = Image::from_raw(1, 1, ColorType::Rgba8, vec![10, 20, 30, 255]).unwrap();
+    let img_path = dir.join("tex.png");
+    std::fs::write(&img_path, img.encode(ImageFormat::Png).unwrap()).unwrap();
+
+    // 3. Write .gltf JSON referencing external files
+    let gltf_text = format!(
+        r#"{{
+          "asset": {{ "version": "2.0" }},
+          "buffers": [{{ "uri": "mesh.bin", "byteLength": {} }}],
+          "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": {} }}],
+          "accessors": [{{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }}],
+          "images": [{{ "uri": "tex.png" }}],
+          "textures": [{{ "source": 0 }}],
+          "materials": [{{ "pbrMetallicRoughness": {{ "baseColorTexture": {{ "index": 0 }} }} }}],
+          "meshes": [{{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "material": 0 }}] }}]
+        }}"#,
+        bin.len(),
+        bin.len()
+    );
+    let gltf_path = dir.join("scene.gltf");
+    std::fs::write(&gltf_path, gltf_text.as_bytes()).unwrap();
+
+    let doc_gltf = load_file(&gltf_path).unwrap();
+    assert_eq!(doc_gltf.meshes[0].primitives[0].positions[1], [2.0, 0.0, 0.0]);
+    assert_eq!(doc_gltf.images[0].rgba, vec![10, 20, 30, 255]);
+
+    // 4. Also test loading a .glb via load_file and GltfDocument::from_file / from_gltf_slice
+    let glb_path = dir.join("scene.glb");
+    let glb_bytes = doc_gltf.to_glb().unwrap();
+    std::fs::write(&glb_path, &glb_bytes).unwrap();
+    let doc_glb = load_file(&glb_path).unwrap();
+    assert_eq!(doc_glb.meshes[0].primitives[0].positions, doc_gltf.meshes[0].primitives[0].positions);
+    assert_eq!(doc_glb.images[0].rgba, vec![10, 20, 30, 255]);
+
+    let doc_from_file = GltfDocument::from_file(&glb_path).unwrap();
+    assert_eq!(doc_from_file, doc_glb);
+
+    let minimal_gltf = br#"{"asset":{"version":"2.0"}}"#;
+    let doc_slice = GltfDocument::from_gltf_slice(minimal_gltf).unwrap();
+    assert!(doc_slice.meshes.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_u32_indices_and_empty_document() {
+    // Empty document (no BIN chunk)
+    let empty_glb = GlbBuilder::new().build().unwrap();
+    let empty_doc = load_glb(&empty_glb).unwrap();
+    assert!(empty_doc.meshes.is_empty());
+    assert!(empty_doc.nodes.is_empty());
+
+    // Large indices (> 65534) force UNSIGNED_INT (5125) path
+    let mut positions = Vec::with_capacity(65536);
+    for i in 0..65536usize {
+        positions.push([i as f32, 0.0, 0.0]);
+    }
+    let mut builder = GlbBuilder::new();
+    builder.add_primitive_mesh(
+        None,
+        GltfPrimitive {
+            positions,
+            indices: vec![0, 65535, 1],
+            ..GltfPrimitive::default()
+        },
+    );
+    let glb = builder.build().unwrap();
+    let doc = load_glb(&glb).unwrap();
+    assert_eq!(doc.meshes[0].primitives[0].indices, vec![0, 65535, 1]);
+}
+
+#[test]
+fn error_handling_and_display() {
+    // Too short
+    let e1 = load_glb(&[0, 1, 2]).unwrap_err();
+    assert!(e1.to_string().contains("invalid header"));
+
+    // Bad magic
+    let e2 = load_glb(&[0u8; 20]).unwrap_err();
+    assert!(matches!(e2, GltfError::InvalidHeader(_)));
+
+    // Unsupported version
+    let mut bad_ver = Vec::new();
+    bad_ver.extend_from_slice(b"glTF");
+    bad_ver.extend_from_slice(&1u32.to_le_bytes());
+    bad_ver.extend_from_slice(&12u32.to_le_bytes());
+    let e3 = load_glb(&bad_ver).unwrap_err();
+    assert!(e3.to_string().contains("unsupported GLB version"));
+
+    // Invalid JSON
+    let e4 = load_gltf_slice(b"{not json").unwrap_err();
+    assert!(matches!(e4, GltfError::Json(_)));
+
+    // Unused GltfImage constructor check
+    let img = GltfImage {
+        name: Some("px".to_string()),
+        width: 1,
+        height: 1,
+        rgba: vec![255, 255, 255, 255],
+    };
+    let mut b = GlbBuilder::new();
+    b.add_image(&img).unwrap();
+    let d = load_glb(&b.build().unwrap()).unwrap();
+    assert_eq!(d.images[0], img);
+}

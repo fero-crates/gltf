@@ -1,0 +1,109 @@
+//! Builds a hierarchical PBR scene with an embedded PNG texture and animation,
+//! packs it to `.glb`, decodes it via `GltfDocument::from_glb`, and verifies round-trip fidelity.
+
+use gltf::{
+    AnimOutputs, AnimProperty, GlbBuilder, GltfAnimChannel, GltfAnimSampler, GltfAnimation,
+    GltfDocument, GltfMaterial, GltfNode, GltfPrimitive, Interpolation,
+};
+use math::{Quat, Vec3};
+
+fn main() {
+    // 4x4 procedural checkerboard RGBA8 texture
+    let mut checker = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let light = (x + y) % 2 == 0;
+            let px = if light {
+                [230u8, 235, 245, 255]
+            } else {
+                [48u8, 64, 96, 255]
+            };
+            checker.extend_from_slice(&px);
+        }
+    }
+
+    let mut builder = GlbBuilder::new();
+    let tex_idx = builder
+        .add_image_rgba(Some("checker".to_string()), 4, 4, &checker)
+        .expect("encode checkerboard PNG");
+
+    let mat_idx = builder.add_material(GltfMaterial {
+        name: Some("HullArmor".to_string()),
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        metallic_factor: 0.7,
+        roughness_factor: 0.35,
+        base_color_tex: Some(tex_idx),
+        ..GltfMaterial::default()
+    });
+
+    let quad = GltfPrimitive {
+        positions: vec![
+            [-0.5, 0.0, -0.5],
+            [0.5, 0.0, -0.5],
+            [0.5, 0.0, 0.5],
+            [-0.5, 0.0, 0.5],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        indices: vec![0, 2, 1, 0, 3, 2],
+        material: Some(mat_idx),
+        ..GltfPrimitive::default()
+    };
+    let mesh_idx = builder.add_primitive_mesh(Some("DeckPlate".to_string()), quad);
+
+    // Parent pedestal + rotating child deck plate
+    let child_idx = builder.add_node(GltfNode {
+        name: Some("TurretDeck".to_string()),
+        mesh: Some(mesh_idx),
+        translation: [0.0, 1.5, 0.0],
+        ..GltfNode::default()
+    });
+    let _root_idx = builder.add_node(GltfNode {
+        name: Some("BasePlinth".to_string()),
+        children: vec![child_idx],
+        translation: [4.0, 0.0, -2.0],
+        ..GltfNode::default()
+    });
+
+    builder.add_animation(GltfAnimation {
+        name: Some("Sweep".to_string()),
+        samplers: vec![GltfAnimSampler {
+            interpolation: Interpolation::Linear,
+            inputs: vec![0.0, 2.0],
+            outputs: AnimOutputs::Quat(vec![
+                Quat::IDENTITY.to_array(),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array(),
+            ]),
+        }],
+        channels: vec![GltfAnimChannel {
+            sampler: 0,
+            target_node: child_idx,
+            property: AnimProperty::Rotation,
+        }],
+    });
+
+    let glb_bytes = builder.build().expect("pack GLB");
+    let doc = GltfDocument::from_glb(&glb_bytes).expect("decode GLB");
+
+    let repacked = doc.to_glb().expect("repack GLB");
+    let doc2 = GltfDocument::from_glb(&repacked).expect("decode repacked GLB");
+    assert_eq!(doc, doc2);
+
+    let worlds = doc.world_transforms();
+    let deck_world_pos = worlds[child_idx].transform_point3(Vec3::ZERO);
+    let mid_rot = doc.animations[0].samplers[0].sample_quat(1.0).unwrap();
+
+    println!(
+        "GLB round-trip OK: {} bytes, {} mesh(es), {} material(s), {} image(s) ({}x{})",
+        glb_bytes.len(),
+        doc.meshes.len(),
+        doc.materials.len(),
+        doc.images.len(),
+        doc.images[0].width,
+        doc.images[0].height,
+    );
+    println!(
+        "Deck world position: ({:.2}, {:.2}, {:.2}), Sweep @ 1.0s quat: {:?}",
+        deck_world_pos.x, deck_world_pos.y, deck_world_pos.z, mid_rot,
+    );
+}

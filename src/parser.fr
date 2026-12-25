@@ -1,0 +1,1711 @@
+//! glTF 2.0 JSON and GLB binary parser and accessor decoder.
+
+use std::path::Path;
+
+use base64::{
+    alphabet,
+    engine::{Engine, GeneralPurpose, general_purpose},
+};
+use image::ImageFormat;
+use json::Value;
+use math::Mat4;
+
+use crate::types::{
+    AlphaMode, AnimOutputs, AnimProperty, GltfAnimChannel, GltfAnimSampler, GltfAnimation,
+    GltfDocument, GltfError, GltfImage, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive, GltfScene,
+    GltfSkin, Interpolation, PrimitiveMode,
+};
+
+const GLB_MAGIC: u32 = 0x46546C67; // "glTF"
+const GLB_VERSION: u32 = 2;
+const CHUNK_JSON: u32 = 0x4E4F534A; // "JSON"
+const CHUNK_BIN: u32 = 0x004E4942; // "BIN\0"
+
+const COMP_BYTE: u64 = 5120;
+const COMP_UBYTE: u64 = 5121;
+const COMP_SHORT: u64 = 5122;
+const COMP_USHORT: u64 = 5123;
+const COMP_UINT: u64 = 5125;
+const COMP_FLOAT: u64 = 5126;
+
+/// Loads a glTF 2.0 document from a `.glb` binary buffer in memory.
+pub fn load_glb(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
+    load_glb_with_base(bytes, None)
+}
+
+/// Loads a glTF 2.0 document from raw `.gltf` JSON bytes in memory (supporting embedded data URIs).
+pub fn load_gltf_slice(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
+    let root: Value = json::from_slice(bytes)?;
+    parse_document(&root, None, None)
+}
+
+/// Loads a glTF 2.0 document from a `.glb` or `.gltf` file on disk.
+///
+/// For `.gltf` files, relative external `.bin` buffers and image URIs are resolved
+/// against the parent directory of `path`.
+pub fn load_file(path: &Path) -> Result<GltfDocument, GltfError> {
+    let bytes = std::fs::read(path)?;
+    let base_dir = path.parent();
+    if bytes.len() >= 4 && read_u32_le(&bytes, 0) == GLB_MAGIC {
+        load_glb_with_base(&bytes, base_dir)
+    } else {
+        let root: Value = json::from_slice(&bytes)?;
+        parse_document(&root, None, base_dir)
+    }
+}
+
+fn load_glb_with_base(bytes: &[u8], base_dir: Option<&Path>) -> Result<GltfDocument, GltfError> {
+    if bytes.len() < 12 {
+        return Err(GltfError::InvalidHeader(
+            format!(
+            "GLB buffer too short: {} bytes (expected at least 12)",
+            bytes.len()
+        ),
+        ));
+    }
+    let magic = read_u32_le(bytes, 0);
+    if magic != GLB_MAGIC {
+        return Err(GltfError::InvalidHeader(
+            format!(
+            "invalid GLB magic: 0x{:08x} (expected 0x{:08x})",
+            magic, GLB_MAGIC
+        ),
+        ));
+    }
+    let version = read_u32_le(bytes, 4);
+    if version != GLB_VERSION {
+        return Err(GltfError::InvalidHeader(
+            format!(
+            "unsupported GLB version: {} (expected 2)",
+            version
+        ),
+        ));
+    }
+    let total_len = read_u32_le(bytes, 8) as usize;
+    if total_len < 12 || total_len > bytes.len() {
+        return Err(GltfError::InvalidHeader(
+            format!(
+            "GLB header length {} out of bounds for {} byte input",
+            total_len,
+            bytes.len()
+        ),
+        ));
+    }
+
+    let mut offset = 12usize;
+    let mut json_chunk: Option<&[u8]> = None;
+    let mut bin_chunk: Option<&[u8]> = None;
+    let mut chunk_index = 0usize;
+
+    while offset < total_len {
+        if total_len - offset < 8 {
+            return Err(GltfError::InvalidChunk(
+                format!(
+                "truncated chunk header at offset {}",
+                offset
+            ),
+            ));
+        }
+        let chunk_len = read_u32_le(bytes, offset) as usize;
+        let chunk_type = read_u32_le(bytes, offset + 4);
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| GltfError::InvalidChunk("chunk length overflow".to_string()))?;
+        if data_end > total_len {
+            return Err(GltfError::InvalidChunk(
+                format!(
+                "chunk {} extends past end of GLB ({} > {})",
+                chunk_index, data_end, total_len
+            ),
+            ));
+        }
+        let payload = &bytes[data_start..data_end];
+        if chunk_index == 0 {
+            if chunk_type != CHUNK_JSON {
+                return Err(GltfError::InvalidChunk(
+                    format!(
+                    "first GLB chunk must be JSON (0x{:08x}), got 0x{:08x}",
+                    CHUNK_JSON, chunk_type
+                ),
+                ));
+            }
+            json_chunk = Some(payload);
+        } else if chunk_type == CHUNK_BIN && bin_chunk.is_none() {
+            bin_chunk = Some(payload);
+        }
+        offset = data_end;
+        chunk_index += 1;
+    }
+
+    let json_bytes = json_chunk
+        .ok_or_else(|| GltfError::InvalidChunk("missing required JSON chunk".to_string()))?;
+    let root: Value = json::from_slice(json_bytes)?;
+    parse_document(&root, bin_chunk, base_dir)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BufferViewDef {
+    buffer: usize,
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SparseDef {
+    count: usize,
+    indices_buffer_view: usize,
+    indices_byte_offset: usize,
+    indices_component_type: u64,
+    values_buffer_view: usize,
+    values_byte_offset: usize,
+}
+
+#[derive(Clone, Debug)]
+struct AccessorDef {
+    buffer_view: Option<usize>,
+    byte_offset: usize,
+    component_type: u64,
+    normalized: bool,
+    count: usize,
+    elem_type: AccessorType,
+    sparse: Option<SparseDef>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AccessorType {
+    Scalar,
+    Vec2,
+    Vec3,
+    Vec4,
+    Mat2,
+    Mat3,
+    Mat4,
+}
+
+impl AccessorType {
+    fn from_str(s: &str) -> Result<AccessorType, GltfError> {
+        match s {
+            "SCALAR" => Ok(AccessorType::Scalar),
+            "VEC2" => Ok(AccessorType::Vec2),
+            "VEC3" => Ok(AccessorType::Vec3),
+            "VEC4" => Ok(AccessorType::Vec4),
+            "MAT2" => Ok(AccessorType::Mat2),
+            "MAT3" => Ok(AccessorType::Mat3),
+            "MAT4" => Ok(AccessorType::Mat4),
+            _ => Err(GltfError::Unsupported(
+                format!(
+                "unsupported accessor type '{}'",
+                s
+            ),
+            )),
+        }
+    }
+
+    fn components(self) -> usize {
+        match self {
+            AccessorType::Scalar => 1,
+            AccessorType::Vec2 => 2,
+            AccessorType::Vec3 => 3,
+            AccessorType::Vec4 => 4,
+            AccessorType::Mat2 => 4,
+            AccessorType::Mat3 => 9,
+            AccessorType::Mat4 => 16,
+        }
+    }
+
+    fn tight_element_size(self, comp_size: usize) -> usize {
+        // Per glTF 2.0 spec §3.6.2.4, matrix columns are aligned to 4-byte boundaries.
+        match self {
+            AccessorType::Mat2 => align4(2 * comp_size) * 2,
+            AccessorType::Mat3 => align4(3 * comp_size) * 3,
+            AccessorType::Mat4 => align4(4 * comp_size) * 4,
+            _ => self.components() * comp_size,
+        }
+    }
+
+    fn component_byte_offset(self, comp_idx: usize, comp_size: usize) -> usize {
+        match self {
+            AccessorType::Mat2 => {
+                let col = comp_idx / 2;
+                let row = comp_idx % 2;
+                col * align4(2 * comp_size) + row * comp_size
+            }
+            AccessorType::Mat3 => {
+                let col = comp_idx / 3;
+                let row = comp_idx % 3;
+                col * align4(3 * comp_size) + row * comp_size
+            }
+            AccessorType::Mat4 => {
+                let col = comp_idx / 4;
+                let row = comp_idx % 4;
+                col * align4(4 * comp_size) + row * comp_size
+            }
+            _ => comp_idx * comp_size,
+        }
+    }
+}
+
+#[inline]
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn component_size(component_type: u64) -> Result<usize, GltfError> {
+    match component_type {
+        COMP_BYTE | COMP_UBYTE => Ok(1),
+        COMP_SHORT | COMP_USHORT => Ok(2),
+        COMP_UINT | COMP_FLOAT => Ok(4),
+        _ => Err(GltfError::Unsupported(
+            format!(
+            "unsupported accessor componentType {}",
+            component_type
+        ),
+        )),
+    }
+}
+
+struct ParseContext {
+    buffers: Vec<Vec<u8>>,
+    buffer_views: Vec<BufferViewDef>,
+    accessors: Vec<AccessorDef>,
+    texture_sources: Vec<Option<usize>>,
+}
+
+impl ParseContext {
+    fn slice_view(&self, view_idx: usize) -> Result<&[u8], GltfError> {
+        let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
+            GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
+        })?;
+        let buf = self.buffers.get(bv.buffer).ok_or_else(|| {
+            GltfError::InvalidData(format!("buffer index {} out of bounds", bv.buffer))
+        })?;
+        let end = bv
+            .byte_offset
+            .checked_add(bv.byte_length)
+            .ok_or_else(|| GltfError::InvalidData("bufferView byte range overflow".to_string()))?;
+        if end > buf.len() {
+            return Err(GltfError::InvalidData(
+                format!(
+                "bufferView {} range {}..{} exceeds buffer length {}",
+                view_idx,
+                bv.byte_offset,
+                end,
+                buf.len()
+            ),
+            ));
+        }
+        Ok(&buf[bv.byte_offset..end])
+    }
+
+    fn get_accessor(&self, acc_idx: usize) -> Result<&AccessorDef, GltfError> {
+        self.accessors.get(acc_idx).ok_or_else(|| {
+            GltfError::InvalidData(format!("accessor index {} out of bounds", acc_idx))
+        })
+    }
+
+    fn resolve_texture_image(&self, tex_idx: usize) -> Result<usize, GltfError> {
+        let src = self.texture_sources.get(tex_idx).ok_or_else(|| {
+            GltfError::InvalidData(format!("texture index {} out of bounds", tex_idx))
+        })?;
+        src.ok_or_else(|| {
+            GltfError::InvalidData(format!("texture {} has no image source", tex_idx))
+        })
+    }
+
+    fn read_accessor_f32_flat(
+        &self,
+        acc_idx: usize,
+    ) -> Result<(AccessorType, Vec<f32>), GltfError> {
+        let acc = self.get_accessor(acc_idx)?;
+        let comp_sz = component_size(acc.component_type)?;
+        let n_comp = acc.elem_type.components();
+        let total = acc
+            .count
+            .checked_mul(n_comp)
+            .ok_or_else(|| GltfError::InvalidData("accessor element count overflow".to_string()))?;
+        let mut out = vec![0.0f32; total];
+
+        if let Some(view_idx) = acc.buffer_view {
+            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
+                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
+            })?;
+            let view_bytes = self.slice_view(view_idx)?;
+            let elem_sz = acc.elem_type.tight_element_size(comp_sz);
+            let stride = match bv.byte_stride {
+                Some(s) if s > 0 => {
+                    if s < elem_sz {
+                        return Err(GltfError::InvalidData(
+                            format!(
+                            "bufferView byteStride {} smaller than element size {}",
+                            s, elem_sz
+                        ),
+                        ));
+                    }
+                    s
+                }
+                _ => elem_sz,
+            };
+            validate_accessor_bounds(
+                view_bytes.len(),
+                acc.byte_offset,
+                acc.count,
+                stride,
+                elem_sz,
+            )?;
+            for i in 0..acc.count {
+                let elem_base = acc.byte_offset + i * stride;
+                for c in 0..n_comp {
+                    let off = elem_base + acc.elem_type.component_byte_offset(c, comp_sz);
+                    out[i * n_comp + c] =
+                        decode_component_f32(view_bytes, off, acc.component_type, acc.normalized)?;
+                }
+            }
+        }
+
+        if let Some(sp) = acc.sparse {
+            let idx_bytes = self.slice_view(sp.indices_buffer_view)?;
+            let val_bytes = self.slice_view(sp.values_buffer_view)?;
+            let idx_sz = component_size(sp.indices_component_type)?;
+            let elem_sz = acc.elem_type.tight_element_size(comp_sz);
+            validate_accessor_bounds(
+                idx_bytes.len(),
+                sp.indices_byte_offset,
+                sp.count,
+                idx_sz,
+                idx_sz,
+            )?;
+            validate_accessor_bounds(
+                val_bytes.len(),
+                sp.values_byte_offset,
+                sp.count,
+                elem_sz,
+                elem_sz,
+            )?;
+            for k in 0..sp.count {
+                let idx_off = sp.indices_byte_offset + k * idx_sz;
+                let target =
+                    decode_component_u32(idx_bytes, idx_off, sp.indices_component_type)? as usize;
+                if target >= acc.count {
+                    return Err(GltfError::InvalidData(
+                        format!(
+                        "sparse index {} out of bounds for accessor count {}",
+                        target, acc.count
+                    ),
+                    ));
+                }
+                let val_base = sp.values_byte_offset + k * elem_sz;
+                for c in 0..n_comp {
+                    let off = val_base + acc.elem_type.component_byte_offset(c, comp_sz);
+                    out[target * n_comp + c] =
+                        decode_component_f32(val_bytes, off, acc.component_type, acc.normalized)?;
+                }
+            }
+        }
+
+        Ok((acc.elem_type, out))
+    }
+
+    fn read_accessor_u32_scalar(&self, acc_idx: usize) -> Result<Vec<u32>, GltfError> {
+        let acc = self.get_accessor(acc_idx)?;
+        if acc.elem_type != AccessorType::Scalar {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected SCALAR accessor for indices, got {:?}",
+                acc.elem_type
+            ),
+            ));
+        }
+        let comp_sz = component_size(acc.component_type)?;
+        let mut out = vec![0u32; acc.count];
+
+        if let Some(view_idx) = acc.buffer_view {
+            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
+                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
+            })?;
+            let view_bytes = self.slice_view(view_idx)?;
+            let stride = match bv.byte_stride {
+                Some(s) if s > 0 => {
+                    if s < comp_sz {
+                        return Err(GltfError::InvalidData(
+                            format!(
+                            "bufferView byteStride {} smaller than component size {}",
+                            s, comp_sz
+                        ),
+                        ));
+                    }
+                    s
+                }
+                _ => comp_sz,
+            };
+            validate_accessor_bounds(
+                view_bytes.len(),
+                acc.byte_offset,
+                acc.count,
+                stride,
+                comp_sz,
+            )?;
+            for i in 0..acc.count {
+                let off = acc.byte_offset + i * stride;
+                out[i] = decode_component_u32(view_bytes, off, acc.component_type)?;
+            }
+        }
+
+        if let Some(sp) = acc.sparse {
+            let idx_bytes = self.slice_view(sp.indices_buffer_view)?;
+            let val_bytes = self.slice_view(sp.values_buffer_view)?;
+            let idx_sz = component_size(sp.indices_component_type)?;
+            validate_accessor_bounds(
+                idx_bytes.len(),
+                sp.indices_byte_offset,
+                sp.count,
+                idx_sz,
+                idx_sz,
+            )?;
+            validate_accessor_bounds(
+                val_bytes.len(),
+                sp.values_byte_offset,
+                sp.count,
+                comp_sz,
+                comp_sz,
+            )?;
+            for k in 0..sp.count {
+                let target = decode_component_u32(
+                    idx_bytes,
+                    sp.indices_byte_offset + k * idx_sz,
+                    sp.indices_component_type,
+                )? as usize;
+                if target >= acc.count {
+                    return Err(GltfError::InvalidData(
+                        format!(
+                        "sparse index {} out of bounds for accessor count {}",
+                        target, acc.count
+                    ),
+                    ));
+                }
+                out[target] = decode_component_u32(
+                    val_bytes,
+                    sp.values_byte_offset + k * comp_sz,
+                    acc.component_type,
+                )?;
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn read_accessor_u16_vec4(&self, acc_idx: usize) -> Result<Vec<[u16; 4]>, GltfError> {
+        let acc = self.get_accessor(acc_idx)?;
+        if acc.elem_type != AccessorType::Vec4 {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected VEC4 accessor for JOINTS_0, got {:?}",
+                acc.elem_type
+            ),
+            ));
+        }
+        let comp_sz = component_size(acc.component_type)?;
+        let elem_sz = 4 * comp_sz;
+        let mut out = vec![[0u16; 4]; acc.count];
+
+        if let Some(view_idx) = acc.buffer_view {
+            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
+                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
+            })?;
+            let view_bytes = self.slice_view(view_idx)?;
+            let stride = match bv.byte_stride {
+                Some(s) if s > 0 => {
+                    if s < elem_sz {
+                        return Err(GltfError::InvalidData(
+                            format!(
+                            "bufferView byteStride {} smaller than element size {}",
+                            s, elem_sz
+                        ),
+                        ));
+                    }
+                    s
+                }
+                _ => elem_sz,
+            };
+            validate_accessor_bounds(
+                view_bytes.len(),
+                acc.byte_offset,
+                acc.count,
+                stride,
+                elem_sz,
+            )?;
+            for i in 0..acc.count {
+                let base = acc.byte_offset + i * stride;
+                out[i] = [
+                    decode_component_u16(view_bytes, base, acc.component_type)?,
+                    decode_component_u16(view_bytes, base + comp_sz, acc.component_type)?,
+                    decode_component_u16(view_bytes, base + comp_sz * 2, acc.component_type)?,
+                    decode_component_u16(view_bytes, base + comp_sz * 3, acc.component_type)?,
+                ];
+            }
+        }
+
+        if let Some(sp) = acc.sparse {
+            let idx_bytes = self.slice_view(sp.indices_buffer_view)?;
+            let val_bytes = self.slice_view(sp.values_buffer_view)?;
+            let idx_sz = component_size(sp.indices_component_type)?;
+            validate_accessor_bounds(
+                idx_bytes.len(),
+                sp.indices_byte_offset,
+                sp.count,
+                idx_sz,
+                idx_sz,
+            )?;
+            validate_accessor_bounds(
+                val_bytes.len(),
+                sp.values_byte_offset,
+                sp.count,
+                elem_sz,
+                elem_sz,
+            )?;
+            for k in 0..sp.count {
+                let target = decode_component_u32(
+                    idx_bytes,
+                    sp.indices_byte_offset + k * idx_sz,
+                    sp.indices_component_type,
+                )? as usize;
+                if target >= acc.count {
+                    return Err(GltfError::InvalidData(
+                        format!(
+                        "sparse index {} out of bounds for accessor count {}",
+                        target, acc.count
+                    ),
+                    ));
+                }
+                let base = sp.values_byte_offset + k * elem_sz;
+                out[target] = [
+                    decode_component_u16(val_bytes, base, acc.component_type)?,
+                    decode_component_u16(val_bytes, base + comp_sz, acc.component_type)?,
+                    decode_component_u16(val_bytes, base + comp_sz * 2, acc.component_type)?,
+                    decode_component_u16(val_bytes, base + comp_sz * 3, acc.component_type)?,
+                ];
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn read_accessor_vec2(&self, acc_idx: usize) -> Result<Vec<[f32; 2]>, GltfError> {
+        let (ty, flat) = self.read_accessor_f32_flat(acc_idx)?;
+        if ty != AccessorType::Vec2 {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected VEC2 accessor, got {:?}",
+                ty
+            ),
+            ));
+        }
+        let n = flat.len() / 2;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push([flat[i * 2], flat[i * 2 + 1]]);
+        }
+        Ok(out)
+    }
+
+    fn read_accessor_vec3(&self, acc_idx: usize) -> Result<Vec<[f32; 3]>, GltfError> {
+        let (ty, flat) = self.read_accessor_f32_flat(acc_idx)?;
+        if ty != AccessorType::Vec3 {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected VEC3 accessor, got {:?}",
+                ty
+            ),
+            ));
+        }
+        let n = flat.len() / 3;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push([flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]]);
+        }
+        Ok(out)
+    }
+
+    fn read_accessor_vec4(&self, acc_idx: usize) -> Result<Vec<[f32; 4]>, GltfError> {
+        let (ty, flat) = self.read_accessor_f32_flat(acc_idx)?;
+        if ty != AccessorType::Vec4 {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected VEC4 accessor, got {:?}",
+                ty
+            ),
+            ));
+        }
+        let n = flat.len() / 4;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push([
+                flat[i * 4],
+                flat[i * 4 + 1],
+                flat[i * 4 + 2],
+                flat[i * 4 + 3],
+            ]);
+        }
+        Ok(out)
+    }
+
+    fn read_accessor_color(&self, acc_idx: usize) -> Result<Vec<[f32; 4]>, GltfError> {
+        let (ty, flat) = self.read_accessor_f32_flat(acc_idx)?;
+        match ty {
+            AccessorType::Vec4 => {
+                let n = flat.len() / 4;
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    out.push([
+                        flat[i * 4],
+                        flat[i * 4 + 1],
+                        flat[i * 4 + 2],
+                        flat[i * 4 + 3],
+                    ]);
+                }
+                Ok(out)
+            }
+            AccessorType::Vec3 => {
+                let n = flat.len() / 3;
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    out.push([flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2], 1.0]);
+                }
+                Ok(out)
+            }
+            _ => Err(GltfError::InvalidData(
+                format!(
+                "expected VEC3 or VEC4 accessor for COLOR_0, got {:?}",
+                ty
+            ),
+            )),
+        }
+    }
+
+    fn read_accessor_scalar_f32(&self, acc_idx: usize) -> Result<Vec<f32>, GltfError> {
+        let (ty, flat) = self.read_accessor_f32_flat(acc_idx)?;
+        if ty != AccessorType::Scalar {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected SCALAR accessor, got {:?}",
+                ty
+            ),
+            ));
+        }
+        Ok(flat)
+    }
+
+    fn read_accessor_mat4(&self, acc_idx: usize) -> Result<Vec<Mat4>, GltfError> {
+        let (ty, flat) = self.read_accessor_f32_flat(acc_idx)?;
+        if ty != AccessorType::Mat4 {
+            return Err(GltfError::InvalidData(
+                format!(
+                "expected MAT4 accessor, got {:?}",
+                ty
+            ),
+            ));
+        }
+        let n = flat.len() / 16;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = i * 16;
+            let arr = [
+                flat[b],
+                flat[b + 1],
+                flat[b + 2],
+                flat[b + 3],
+                flat[b + 4],
+                flat[b + 5],
+                flat[b + 6],
+                flat[b + 7],
+                flat[b + 8],
+                flat[b + 9],
+                flat[b + 10],
+                flat[b + 11],
+                flat[b + 12],
+                flat[b + 13],
+                flat[b + 14],
+                flat[b + 15],
+            ];
+            out.push(Mat4::from_cols_array(&arr));
+        }
+        Ok(out)
+    }
+}
+
+fn validate_accessor_bounds(
+    view_len: usize,
+    byte_offset: usize,
+    count: usize,
+    stride: usize,
+    elem_size: usize,
+) -> Result<(), GltfError> {
+    if count == 0 {
+        return Ok(());
+    }
+    let last_start = byte_offset
+        .checked_add(
+            (count - 1)
+                .checked_mul(stride)
+                .ok_or_else(|| GltfError::InvalidData("accessor stride overflow".to_string()))?,
+        )
+        .ok_or_else(|| GltfError::InvalidData("accessor offset overflow".to_string()))?;
+    let end = last_start
+        .checked_add(elem_size)
+        .ok_or_else(|| GltfError::InvalidData("accessor end overflow".to_string()))?;
+    if end > view_len {
+        return Err(GltfError::InvalidData(
+            format!(
+            "accessor range {}..{} exceeds bufferView length {}",
+            byte_offset, end, view_len
+        ),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_component_f32(
+    bytes: &[u8],
+    offset: usize,
+    component_type: u64,
+    normalized: bool,
+) -> Result<f32, GltfError> {
+    match component_type {
+        COMP_BYTE => {
+            let v = bytes[offset] as i8;
+            Ok(if normalized {
+                (v as f32 / 127.0).max(-1.0)
+            } else {
+                v as f32
+            })
+        }
+        COMP_UBYTE => {
+            let v = bytes[offset];
+            Ok(if normalized {
+                v as f32 / 255.0
+            } else {
+                v as f32
+            })
+        }
+        COMP_SHORT => {
+            let v = i16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            Ok(if normalized {
+                (v as f32 / 32767.0).max(-1.0)
+            } else {
+                v as f32
+            })
+        }
+        COMP_USHORT => {
+            let v = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            Ok(if normalized {
+                v as f32 / 65535.0
+            } else {
+                v as f32
+            })
+        }
+        COMP_UINT => {
+            let v = read_u32_le(bytes, offset);
+            Ok(v as f32)
+        }
+        COMP_FLOAT => Ok(f32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])),
+        _ => Err(GltfError::Unsupported(
+            format!(
+            "unsupported componentType {}",
+            component_type
+        ),
+        )),
+    }
+}
+
+fn decode_component_u32(
+    bytes: &[u8],
+    offset: usize,
+    component_type: u64,
+) -> Result<u32, GltfError> {
+    match component_type {
+        COMP_UBYTE => Ok(bytes[offset] as u32),
+        COMP_USHORT => Ok(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as u32),
+        COMP_UINT => Ok(read_u32_le(bytes, offset)),
+        _ => Err(GltfError::InvalidData(
+            format!(
+            "invalid integer index componentType {}",
+            component_type
+        ),
+        )),
+    }
+}
+
+fn decode_component_u16(
+    bytes: &[u8],
+    offset: usize,
+    component_type: u64,
+) -> Result<u16, GltfError> {
+    match component_type {
+        COMP_UBYTE => Ok(bytes[offset] as u16),
+        COMP_USHORT => Ok(u16::from_le_bytes([bytes[offset], bytes[offset + 1]])),
+        _ => Err(GltfError::InvalidData(
+            format!(
+            "invalid joint index componentType {} (expected UNSIGNED_BYTE or UNSIGNED_SHORT)",
+            component_type
+        ),
+        )),
+    }
+}
+
+fn parse_document(
+    root: &Value,
+    bin_chunk: Option<&[u8]>,
+    base_dir: Option<&Path>,
+) -> Result<GltfDocument, GltfError> {
+    if !root.is_object() {
+        return Err(GltfError::Json(
+            "glTF root must be a JSON object".to_string(),
+        ));
+    }
+    // Validate asset.version starts with "2."
+    let version = root
+        .get("asset")
+        .and_then(|a| a.get("version"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| GltfError::Json("missing required 'asset.version'".to_string()))?;
+    if !version.starts_with("2.") {
+        return Err(GltfError::Unsupported(
+            format!(
+            "unsupported glTF asset version '{}' (expected 2.x)",
+            version
+        ),
+        ));
+    }
+
+    let buffers = parse_buffers(root, bin_chunk, base_dir)?;
+    let buffer_views = parse_buffer_views(root)?;
+    let accessors = parse_accessors(root)?;
+    let texture_sources = parse_texture_sources(root)?;
+
+    let ctx = ParseContext {
+        buffers,
+        buffer_views,
+        accessors,
+        texture_sources,
+    };
+
+    let images = parse_images(root, &ctx, base_dir)?;
+    let materials = parse_materials(root, &ctx)?;
+    let meshes = parse_meshes(root, &ctx)?;
+    let nodes = parse_nodes(root)?;
+    let skins = parse_skins(root, &ctx)?;
+    let animations = parse_animations(root, &ctx)?;
+    let scenes = parse_scenes(root)?;
+    let default_scene = get_opt_usize(root, "scene")?;
+
+    Ok(GltfDocument {
+        meshes,
+        materials,
+        images,
+        nodes,
+        skins,
+        animations,
+        scenes,
+        default_scene,
+    })
+}
+
+fn parse_buffers(
+    root: &Value,
+    bin_chunk: Option<&[u8]>,
+    base_dir: Option<&Path>,
+) -> Result<Vec<Vec<u8>>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "buffers")? else {
+        return Ok(out);
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        let byte_length = get_req_usize(item, "byteLength")?;
+        let data = match item.get("uri").and_then(|v| v.as_str()) {
+            Some(uri) => load_uri_bytes(uri, base_dir)?,
+            None => {
+                if idx == 0 {
+                    match bin_chunk {
+                        Some(chunk) => chunk.to_vec(),
+                        None => {
+                            return Err(GltfError::InvalidData(
+                                "buffer 0 has no URI and no GLB BIN chunk".to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(GltfError::InvalidData(
+                        format!(
+                        "buffer {} missing required URI",
+                        idx
+                    ),
+                    ));
+                }
+            }
+        };
+        if data.len() < byte_length {
+            return Err(GltfError::InvalidData(
+                format!(
+                "buffer {} decoded length {} is smaller than declared byteLength {}",
+                idx,
+                data.len(),
+                byte_length
+            ),
+            ));
+        }
+        out.push(data);
+    }
+    Ok(out)
+}
+
+fn parse_buffer_views(root: &Value) -> Result<Vec<BufferViewDef>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "bufferViews")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let buffer = get_req_usize(item, "buffer")?;
+        let byte_offset = get_opt_usize(item, "byteOffset")?.unwrap_or(0);
+        let byte_length = get_req_usize(item, "byteLength")?;
+        let byte_stride = get_opt_usize(item, "byteStride")?;
+        out.push(BufferViewDef {
+            buffer,
+            byte_offset,
+            byte_length,
+            byte_stride,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_accessors(root: &Value) -> Result<Vec<AccessorDef>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "accessors")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let buffer_view = get_opt_usize(item, "bufferView")?;
+        let byte_offset = get_opt_usize(item, "byteOffset")?.unwrap_or(0);
+        let component_type = item
+            .get("componentType")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| GltfError::Json("accessor missing 'componentType'".to_string()))?;
+        let normalized = item
+            .get("normalized")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let count = get_req_usize(item, "count")?;
+        let type_str = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| GltfError::Json("accessor missing 'type'".to_string()))?;
+        let elem_type = AccessorType::from_str(type_str)?;
+
+        let sparse = match item.get("sparse") {
+            Some(sp) if !sp.is_null() => {
+                let sp_count = get_req_usize(sp, "count")?;
+                let sp_indices = sp.get("indices").ok_or_else(|| {
+                    GltfError::Json("sparse accessor missing 'indices'".to_string())
+                })?;
+                let sp_values = sp.get("values").ok_or_else(|| {
+                    GltfError::Json("sparse accessor missing 'values'".to_string())
+                })?;
+                let indices_buffer_view = get_req_usize(sp_indices, "bufferView")?;
+                let indices_byte_offset = get_opt_usize(sp_indices, "byteOffset")?.unwrap_or(0);
+                let indices_component_type = sp_indices
+                    .get("componentType")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        GltfError::Json("sparse.indices missing 'componentType'".to_string())
+                    })?;
+                let values_buffer_view = get_req_usize(sp_values, "bufferView")?;
+                let values_byte_offset = get_opt_usize(sp_values, "byteOffset")?.unwrap_or(0);
+                Some(SparseDef {
+                    count: sp_count,
+                    indices_buffer_view,
+                    indices_byte_offset,
+                    indices_component_type,
+                    values_buffer_view,
+                    values_byte_offset,
+                })
+            }
+            _ => None,
+        };
+
+        out.push(AccessorDef {
+            buffer_view,
+            byte_offset,
+            component_type,
+            normalized,
+            count,
+            elem_type,
+            sparse,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_texture_sources(root: &Value) -> Result<Vec<Option<usize>>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "textures")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let mut src = get_opt_usize(item, "source")?;
+        if src.is_none() {
+            if let Some(webp_ext) = item
+                .get("extensions")
+                .and_then(|e| e.get("EXT_texture_webp"))
+            {
+                src = get_opt_usize(webp_ext, "source")?;
+            }
+        }
+        out.push(src);
+    }
+    Ok(out)
+}
+
+fn parse_images(
+    root: &Value,
+    ctx: &ParseContext,
+    base_dir: Option<&Path>,
+) -> Result<Vec<GltfImage>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "images")? else {
+        return Ok(out);
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        let name = get_opt_string(item, "name");
+        let mime_type = item.get("mimeType").and_then(|v| v.as_str());
+        let raw_bytes: Vec<u8> = if let Some(bv_idx) = get_opt_usize(item, "bufferView")? {
+            ctx.slice_view(bv_idx)?.to_vec()
+        } else if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
+            load_uri_bytes(uri, base_dir)?
+        } else {
+            return Err(GltfError::InvalidData(
+                format!(
+                "image {} has neither 'bufferView' nor 'uri'",
+                idx
+            ),
+            ));
+        };
+
+        let decoded = decode_image_bytes(&raw_bytes, mime_type)?;
+        let rgba_img = decoded.to_rgba8();
+        out.push(GltfImage {
+            name,
+            width: rgba_img.width(),
+            height: rgba_img.height(),
+            rgba: rgba_img.into_raw(),
+        });
+    }
+    Ok(out)
+}
+
+fn decode_image_bytes(bytes: &[u8], mime_type: Option<&str>) -> Result<image::Image, GltfError> {
+    if let Ok(fmt) = ImageFormat::from_bytes(bytes) {
+        return Ok(image::Image::from_memory_with_format(bytes, fmt)?);
+    }
+    if let Some(mime) = mime_type {
+        let fmt = match mime {
+            "image/png" => Some(ImageFormat::Png),
+            "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+            "image/webp" => Some(ImageFormat::WebP),
+            "image/bmp" => Some(ImageFormat::Bmp),
+            _ => None,
+        };
+        if let Some(f) = fmt {
+            return Ok(image::Image::from_memory_with_format(bytes, f)?);
+        }
+    }
+    Ok(image::Image::from_memory(bytes)?)
+}
+
+fn parse_materials(root: &Value, ctx: &ParseContext) -> Result<Vec<GltfMaterial>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "materials")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let mut mat = GltfMaterial::default();
+        mat.name = get_opt_string(item, "name");
+
+        if let Some(pbr) = item.get("pbrMetallicRoughness") {
+            if let Some(c) = get_opt_f32_array4(pbr, "baseColorFactor")? {
+                mat.base_color_factor = c;
+            }
+            if let Some(m) = get_opt_f32(pbr, "metallicFactor")? {
+                mat.metallic_factor = m;
+            }
+            if let Some(r) = get_opt_f32(pbr, "roughnessFactor")? {
+                mat.roughness_factor = r;
+            }
+            if let Some(tex) = pbr.get("baseColorTexture") {
+                let tex_idx = get_req_usize(tex, "index")?;
+                mat.base_color_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            }
+            if let Some(tex) = pbr.get("metallicRoughnessTexture") {
+                let tex_idx = get_req_usize(tex, "index")?;
+                mat.metallic_roughness_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            }
+        }
+
+        if let Some(normal) = item.get("normalTexture") {
+            let tex_idx = get_req_usize(normal, "index")?;
+            mat.normal_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            if let Some(scale) = get_opt_f32(normal, "scale")? {
+                mat.normal_scale = scale;
+            }
+        }
+        if let Some(occ) = item.get("occlusionTexture") {
+            let tex_idx = get_req_usize(occ, "index")?;
+            mat.occlusion_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            if let Some(strength) = get_opt_f32(occ, "strength")? {
+                mat.occlusion_strength = strength;
+            }
+        }
+        if let Some(emissive) = item.get("emissiveTexture") {
+            let tex_idx = get_req_usize(emissive, "index")?;
+            mat.emissive_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+        }
+        if let Some(ef) = get_opt_f32_array3(item, "emissiveFactor")? {
+            mat.emissive_factor = ef;
+        }
+        if let Some(mode_str) = item.get("alphaMode").and_then(|v| v.as_str()) {
+            mat.alpha_mode = AlphaMode::from_gltf(mode_str).ok_or_else(|| {
+                GltfError::InvalidData(format!("invalid alphaMode '{}'", mode_str))
+            })?;
+        }
+        if let Some(cutoff) = get_opt_f32(item, "alphaCutoff")? {
+            mat.alpha_cutoff = cutoff;
+        }
+        if let Some(ds) = item.get("doubleSided").and_then(|v| v.as_bool()) {
+            mat.double_sided = ds;
+        }
+        out.push(mat);
+    }
+    Ok(out)
+}
+
+fn parse_meshes(root: &Value, ctx: &ParseContext) -> Result<Vec<GltfMesh>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "meshes")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let name = get_opt_string(item, "name");
+        let prim_arr = get_opt_array(item, "primitives")?
+            .ok_or_else(|| GltfError::Json("mesh missing 'primitives' array".to_string()))?;
+        let mut primitives = Vec::with_capacity(prim_arr.len());
+        for p in prim_arr.iter() {
+            let mut prim = GltfPrimitive::default();
+            if let Some(mode_val) = p.get("mode").and_then(|v| v.as_u64()) {
+                prim.mode = PrimitiveMode::from_gltf(mode_val).ok_or_else(|| {
+                    GltfError::Unsupported(format!("unsupported primitive mode {}", mode_val))
+                })?;
+            }
+            prim.material = get_opt_usize(p, "material")?;
+            if let Some(idx_acc) = get_opt_usize(p, "indices")? {
+                prim.indices = ctx.read_accessor_u32_scalar(idx_acc)?;
+            }
+            let attrs = p
+                .get("attributes")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    GltfError::Json("primitive missing 'attributes' object".to_string())
+                })?;
+            if let Some(acc) = get_map_usize(attrs, "POSITION")? {
+                prim.positions = ctx.read_accessor_vec3(acc)?;
+            }
+            if let Some(acc) = get_map_usize(attrs, "NORMAL")? {
+                prim.normals = ctx.read_accessor_vec3(acc)?;
+            }
+            if let Some(acc) = get_map_usize(attrs, "TANGENT")? {
+                prim.tangents = ctx.read_accessor_vec4(acc)?;
+            }
+            if let Some(acc) = get_map_usize(attrs, "TEXCOORD_0")? {
+                prim.uvs = ctx.read_accessor_vec2(acc)?;
+            }
+            if let Some(acc) = get_map_usize(attrs, "COLOR_0")? {
+                prim.colors = ctx.read_accessor_color(acc)?;
+            }
+            if let Some(acc) = get_map_usize(attrs, "JOINTS_0")? {
+                prim.joints = ctx.read_accessor_u16_vec4(acc)?;
+            }
+            if let Some(acc) = get_map_usize(attrs, "WEIGHTS_0")? {
+                prim.weights = ctx.read_accessor_vec4(acc)?;
+            }
+            primitives.push(prim);
+        }
+        out.push(GltfMesh { name, primitives });
+    }
+    Ok(out)
+}
+
+fn parse_nodes(root: &Value) -> Result<Vec<GltfNode>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "nodes")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let mut node = GltfNode::default();
+        node.name = get_opt_string(item, "name");
+        node.mesh = get_opt_usize(item, "mesh")?;
+        node.skin = get_opt_usize(item, "skin")?;
+        if let Some(children_arr) = get_opt_array(item, "children")? {
+            let mut children = Vec::with_capacity(children_arr.len());
+            for c in children_arr.iter() {
+                let idx = c.as_u64().ok_or_else(|| {
+                    GltfError::Json("node child index must be an integer".to_string())
+                })? as usize;
+                children.push(idx);
+            }
+            node.children = children;
+        }
+        if let Some(t) = get_opt_f32_array3(item, "translation")? {
+            node.translation = t;
+        }
+        if let Some(r) = get_opt_f32_array4(item, "rotation")? {
+            node.rotation = r;
+        }
+        if let Some(s) = get_opt_f32_array3(item, "scale")? {
+            node.scale = s;
+        }
+        if let Some(m) = get_opt_f32_array16(item, "matrix")? {
+            node.matrix = Some(Mat4::from_cols_array(&m));
+        }
+        out.push(node);
+    }
+    Ok(out)
+}
+
+fn parse_skins(root: &Value, ctx: &ParseContext) -> Result<Vec<GltfSkin>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "skins")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let name = get_opt_string(item, "name");
+        let skeleton = get_opt_usize(item, "skeleton")?;
+        let joints_arr = get_opt_array(item, "joints")?
+            .ok_or_else(|| GltfError::Json("skin missing 'joints' array".to_string()))?;
+        let mut joints = Vec::with_capacity(joints_arr.len());
+        for j in joints_arr.iter() {
+            let idx = j
+                .as_u64()
+                .ok_or_else(|| GltfError::Json("skin joint index must be an integer".to_string()))?
+                as usize;
+            joints.push(idx);
+        }
+        let inverse_bind_matrices = match get_opt_usize(item, "inverseBindMatrices")? {
+            Some(acc) => ctx.read_accessor_mat4(acc)?,
+            None => vec![Mat4::IDENTITY; joints.len()],
+        };
+        out.push(GltfSkin {
+            name,
+            joints,
+            skeleton,
+            inverse_bind_matrices,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_animations(root: &Value, ctx: &ParseContext) -> Result<Vec<GltfAnimation>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "animations")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let name = get_opt_string(item, "name");
+        let samplers_arr = get_opt_array(item, "samplers")?
+            .ok_or_else(|| GltfError::Json("animation missing 'samplers'".to_string()))?;
+        let channels_arr = get_opt_array(item, "channels")?
+            .ok_or_else(|| GltfError::Json("animation missing 'channels'".to_string()))?;
+
+        let mut samplers = Vec::with_capacity(samplers_arr.len());
+        for s in samplers_arr.iter() {
+            let input_acc = get_req_usize(s, "input")?;
+            let output_acc = get_req_usize(s, "output")?;
+            let interp = match s.get("interpolation").and_then(|v| v.as_str()) {
+                Some(st) => Interpolation::from_gltf(st).ok_or_else(|| {
+                    GltfError::Unsupported(format!("unsupported animation interpolation '{}'", st))
+                })?,
+                None => Interpolation::Linear,
+            };
+            let inputs = ctx.read_accessor_scalar_f32(input_acc)?;
+            let (out_ty, flat) = ctx.read_accessor_f32_flat(output_acc)?;
+            let outputs = match out_ty {
+                AccessorType::Vec3 => {
+                    let n = flat.len() / 3;
+                    let mut v = Vec::with_capacity(n);
+                    for i in 0..n {
+                        v.push([flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]]);
+                    }
+                    AnimOutputs::Vec3(v)
+                }
+                AccessorType::Vec4 => {
+                    let n = flat.len() / 4;
+                    let mut v = Vec::with_capacity(n);
+                    for i in 0..n {
+                        v.push([
+                            flat[i * 4],
+                            flat[i * 4 + 1],
+                            flat[i * 4 + 2],
+                            flat[i * 4 + 3],
+                        ]);
+                    }
+                    AnimOutputs::Quat(v)
+                }
+                AccessorType::Scalar => AnimOutputs::Scalar(flat),
+                _ => {
+                    return Err(GltfError::InvalidData(
+                        format!(
+                        "unsupported animation output accessor type {:?}",
+                        out_ty
+                    ),
+                    ));
+                }
+            };
+            samplers.push(GltfAnimSampler {
+                interpolation: interp,
+                inputs,
+                outputs,
+            });
+        }
+
+        let mut channels = Vec::with_capacity(channels_arr.len());
+        for c in channels_arr.iter() {
+            let sampler = get_req_usize(c, "sampler")?;
+            let target = c
+                .get("target")
+                .ok_or_else(|| GltfError::Json("animation channel missing 'target'".to_string()))?;
+            let Some(target_node) = get_opt_usize(target, "node")? else {
+                // Per glTF 2.0 spec §5.5, channels without target.node are ignored.
+                continue;
+            };
+            let path_str = target.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                GltfError::Json("animation channel target missing 'path'".to_string())
+            })?;
+            let property = AnimProperty::from_gltf(path_str).ok_or_else(|| {
+                GltfError::Unsupported(format!("unsupported animation target path '{}'", path_str))
+            })?;
+            channels.push(GltfAnimChannel {
+                sampler,
+                target_node,
+                property,
+            });
+        }
+
+        out.push(GltfAnimation {
+            name,
+            channels,
+            samplers,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_scenes(root: &Value) -> Result<Vec<GltfScene>, GltfError> {
+    let mut out = Vec::new();
+    let Some(arr) = get_opt_array(root, "scenes")? else {
+        return Ok(out);
+    };
+    for item in arr.iter() {
+        let name = get_opt_string(item, "name");
+        let mut nodes = Vec::new();
+        if let Some(nodes_arr) = get_opt_array(item, "nodes")? {
+            for n in nodes_arr.iter() {
+                let idx = n.as_u64().ok_or_else(|| {
+                    GltfError::Json("scene node index must be an integer".to_string())
+                })? as usize;
+                nodes.push(idx);
+            }
+        }
+        out.push(GltfScene { name, nodes });
+    }
+    Ok(out)
+}
+
+fn load_uri_bytes(uri: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, GltfError> {
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let comma = rest.find(',').ok_or_else(|| {
+            GltfError::InvalidData("malformed data URI (missing ',')".to_string())
+        })?;
+        let header = &rest[..comma];
+        let payload = &rest[comma + 1..];
+        if header.ends_with(";base64") {
+            let engine = GeneralPurpose::new(&alphabet::STANDARD, general_purpose::PAD_INDIFFERENT);
+            let cleaned: Vec<u8> = payload
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            return engine
+                .decode(&cleaned)
+                .map_err(|e| GltfError::InvalidData(format!("invalid base64 data URI: {}", e)));
+        }
+        return Ok(percent_decode(payload));
+    }
+
+    let dir = base_dir.ok_or_else(|| {
+        GltfError::InvalidData(
+            format!(
+            "cannot resolve external URI '{}' without a base directory (use load_file)",
+            uri
+        ),
+        )
+    })?;
+    let decoded_name = String::from_utf8(percent_decode(uri))
+        .map_err(|_| GltfError::InvalidData(format!("invalid UTF-8 in URI '{}'", uri)))?;
+    let full_path = dir.join(decoded_name);
+    Ok(std::fs::read(&full_path)?)
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn get_opt_string(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn get_opt_array<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Vec<Value>>, GltfError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_array()
+            .map(Some)
+            .ok_or_else(|| GltfError::Json(format!("field '{}' must be an array", key))),
+    }
+}
+
+fn get_req_usize(v: &Value, key: &str) -> Result<usize, GltfError> {
+    v.get(key)
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize)
+        .ok_or_else(|| GltfError::Json(format!("missing or invalid integer field '{}'", key)))
+}
+
+fn get_opt_usize(v: &Value, key: &str) -> Result<Option<usize>, GltfError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_u64().map(|n| Some(n as usize)).ok_or_else(|| {
+            GltfError::Json(format!("field '{}' must be a non-negative integer", key))
+        }),
+    }
+}
+
+fn get_map_usize(
+    map: &std::collections::BTreeMap<String, Value>,
+    key: &str,
+) -> Result<Option<usize>, GltfError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_u64().map(|n| Some(n as usize)).ok_or_else(|| {
+            GltfError::Json(format!("attribute '{}' must be a non-negative integer", key))
+        }),
+    }
+}
+
+fn get_opt_f32(v: &Value, key: &str) -> Result<Option<f32>, GltfError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_f64()
+            .map(|x| Some(x as f32))
+            .ok_or_else(|| GltfError::Json(format!("field '{}' must be a number", key))),
+    }
+}
+
+fn get_opt_f32_array3(v: &Value, key: &str) -> Result<Option<[f32; 3]>, GltfError> {
+    let Some(arr) = get_opt_array(v, key)? else {
+        return Ok(None);
+    };
+    if arr.len() != 3 {
+        return Err(GltfError::Json(
+            format!(
+            "field '{}' must have 3 elements, got {}",
+            key,
+            arr.len()
+        ),
+        ));
+    }
+    Ok(Some([
+        req_f32(&arr[0], key)?,
+        req_f32(&arr[1], key)?,
+        req_f32(&arr[2], key)?,
+    ]))
+}
+
+fn get_opt_f32_array4(v: &Value, key: &str) -> Result<Option<[f32; 4]>, GltfError> {
+    let Some(arr) = get_opt_array(v, key)? else {
+        return Ok(None);
+    };
+    if arr.len() != 4 {
+        return Err(GltfError::Json(
+            format!(
+            "field '{}' must have 4 elements, got {}",
+            key,
+            arr.len()
+        ),
+        ));
+    }
+    Ok(Some([
+        req_f32(&arr[0], key)?,
+        req_f32(&arr[1], key)?,
+        req_f32(&arr[2], key)?,
+        req_f32(&arr[3], key)?,
+    ]))
+}
+
+fn get_opt_f32_array16(v: &Value, key: &str) -> Result<Option<[f32; 16]>, GltfError> {
+    let Some(arr) = get_opt_array(v, key)? else {
+        return Ok(None);
+    };
+    if arr.len() != 16 {
+        return Err(GltfError::Json(
+            format!(
+            "field '{}' must have 16 elements, got {}",
+            key,
+            arr.len()
+        ),
+        ));
+    }
+    let mut out = [0.0f32; 16];
+    for i in 0..16 {
+        out[i] = req_f32(&arr[i], key)?;
+    }
+    Ok(Some(out))
+}
+
+fn req_f32(v: &Value, key: &str) -> Result<f32, GltfError> {
+    v.as_f64()
+        .map(|x| x as f32)
+        .ok_or_else(|| GltfError::Json(format!("element of '{}' must be a number", key)))
+}
+
+#[cfg(test)]
+mod benches {
+    use std::bench::{Bencher, black_box};
+
+    use crate::{
+        builder::GlbBuilder,
+        parser::load_glb,
+        types::{GltfMaterial, GltfNode, GltfPrimitive},
+    };
+
+    fn make_benchmark_glb(grid_side: usize) -> Vec<u8> {
+        let mut positions = Vec::with_capacity(grid_side * grid_side);
+        let mut normals = Vec::with_capacity(grid_side * grid_side);
+        let mut uvs = Vec::with_capacity(grid_side * grid_side);
+        for z in 0..grid_side {
+            for x in 0..grid_side {
+                positions.push([x as f32, 0.0, z as f32]);
+                normals.push([0.0, 1.0, 0.0]);
+                uvs.push([x as f32 / grid_side as f32, z as f32 / grid_side as f32]);
+            }
+        }
+        let mut indices = Vec::with_capacity((grid_side - 1) * (grid_side - 1) * 6);
+        for z in 0..(grid_side - 1) {
+            for x in 0..(grid_side - 1) {
+                let i0 = (z * grid_side + x) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + grid_side as u32;
+                let i3 = i2 + 1;
+                indices.push(i0);
+                indices.push(i2);
+                indices.push(i1);
+                indices.push(i1);
+                indices.push(i2);
+                indices.push(i3);
+            }
+        }
+
+        let mut builder = GlbBuilder::new();
+        let mat = builder.add_material(GltfMaterial {
+            name: Some("BenchMat".to_string()),
+            base_color_factor: [0.8, 0.8, 0.9, 1.0],
+            metallic_factor: 0.4,
+            roughness_factor: 0.5,
+            ..GltfMaterial::default()
+        });
+        let mesh = builder.add_primitive_mesh(
+            Some("BenchGrid".to_string()),
+            GltfPrimitive {
+                positions,
+                normals,
+                uvs,
+                indices,
+                material: Some(mat),
+                ..GltfPrimitive::default()
+            },
+        );
+        builder.add_node(GltfNode {
+            name: Some("Root".to_string()),
+            mesh: Some(mesh),
+            ..GltfNode::default()
+        });
+        builder.build().unwrap()
+    }
+
+    #[bench]
+    fn parse_glb_2048_tris(b: &mut Bencher) {
+        let glb = make_benchmark_glb(33);
+        b.set_bytes(glb.len() as u64);
+        b.iter(|| {
+            let doc = load_glb(black_box(&glb)).unwrap();
+            black_box(doc.meshes[0].primitives[0].indices.len())
+        });
+    }
+
+    #[bench]
+    fn roundtrip_glb_write_and_parse(b: &mut Bencher) {
+        let glb = make_benchmark_glb(17);
+        let doc = load_glb(&glb).unwrap();
+        b.set_bytes(glb.len() as u64);
+        b.iter(|| {
+            let packed = black_box(&doc).to_glb().unwrap();
+            let decoded = load_glb(&packed).unwrap();
+            black_box(decoded.meshes[0].primitives[0].positions.len())
+        });
+    }
+}

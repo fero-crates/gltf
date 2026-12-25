@@ -1,0 +1,761 @@
+//! Programmatic glTF 2.0 `.glb` binary asset builder.
+
+use image::{ColorType, Image, ImageFormat};
+use json::{Map, Value};
+use math::Mat4;
+
+use crate::types::{
+    AlphaMode, AnimOutputs, GltfAnimation, GltfDocument, GltfError, GltfImage, GltfMaterial,
+    GltfMesh, GltfNode, GltfPrimitive, GltfScene, GltfSkin, Interpolation, PrimitiveMode,
+};
+
+const GLB_MAGIC: u32 = 0x46546C67; // "glTF"
+const GLB_VERSION: u32 = 2;
+const CHUNK_JSON: u32 = 0x4E4F534A; // "JSON"
+const CHUNK_BIN: u32 = 0x004E4942; // "BIN\0"
+
+const COMP_USHORT: u64 = 5123;
+const COMP_UINT: u64 = 5125;
+const COMP_FLOAT: u64 = 5126;
+
+const TARGET_ARRAY_BUFFER: u64 = 34962;
+const TARGET_ELEMENT_ARRAY_BUFFER: u64 = 34963;
+
+struct PendingImage {
+    name: Option<String>,
+    mime_type: String,
+    encoded_bytes: Vec<u8>,
+}
+
+/// Builder for programmatically packing meshes, PBR materials, embedded PNG textures,
+/// hierarchy nodes, skins, and animations into a spec-compliant glTF 2.0 `.glb` binary.
+#[derive(Default)]
+pub struct GlbBuilder {
+    meshes: Vec<GltfMesh>,
+    materials: Vec<GltfMaterial>,
+    images: Vec<PendingImage>,
+    nodes: Vec<GltfNode>,
+    skins: Vec<GltfSkin>,
+    animations: Vec<GltfAnimation>,
+    scenes: Vec<GltfScene>,
+    default_scene: Option<usize>,
+}
+
+impl GlbBuilder {
+    /// Creates an empty [`GlbBuilder`].
+    pub fn new() -> GlbBuilder {
+        GlbBuilder::default()
+    }
+
+    /// Adds a mesh and returns its mesh index.
+    pub fn add_mesh(&mut self, mesh: GltfMesh) -> usize {
+        let idx = self.meshes.len();
+        self.meshes.push(mesh);
+        idx
+    }
+
+    /// Adds a single-primitive mesh and returns its mesh index.
+    pub fn add_primitive_mesh(&mut self, name: Option<String>, primitive: GltfPrimitive) -> usize {
+        self.add_mesh(GltfMesh {
+            name,
+            primitives: vec![primitive],
+        })
+    }
+
+    /// Adds a PBR material and returns its material index.
+    pub fn add_material(&mut self, material: GltfMaterial) -> usize {
+        let idx = self.materials.len();
+        self.materials.push(material);
+        idx
+    }
+
+    /// Encodes an RGBA8 pixel buffer as PNG, embeds it in the GLB, and returns its image/texture
+    /// index.
+    pub fn add_image_rgba(
+        &mut self,
+        name: Option<String>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<usize, GltfError> {
+        let img = Image::from_raw(width, height, ColorType::Rgba8, rgba.to_vec())?;
+        let encoded = img.encode(ImageFormat::Png)?;
+        Ok(self.add_image_bytes(name, "image/png", encoded))
+    }
+
+    /// Encodes a [`GltfImage`] as PNG, embeds it in the GLB, and returns its image/texture index.
+    pub fn add_image(&mut self, image: &GltfImage) -> Result<usize, GltfError> {
+        self.add_image_rgba(image.name.clone(), image.width, image.height, &image.rgba)
+    }
+
+    /// Embeds already-encoded image bytes (e.g., PNG, JPEG, or WebP) and returns its image/texture
+    /// index.
+    pub fn add_image_bytes(
+        &mut self,
+        name: Option<String>,
+        mime_type: &str,
+        encoded_bytes: Vec<u8>,
+    ) -> usize {
+        let idx = self.images.len();
+        self.images.push(PendingImage {
+            name,
+            mime_type: mime_type.to_string(),
+            encoded_bytes,
+        });
+        idx
+    }
+
+    /// Adds a scene hierarchy node and returns its node index.
+    pub fn add_node(&mut self, node: GltfNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        idx
+    }
+
+    /// Adds a skeletal skin and returns its skin index.
+    pub fn add_skin(&mut self, skin: GltfSkin) -> usize {
+        let idx = self.skins.len();
+        self.skins.push(skin);
+        idx
+    }
+
+    /// Adds a keyframe animation clip and returns its animation index.
+    pub fn add_animation(&mut self, animation: GltfAnimation) -> usize {
+        let idx = self.animations.len();
+        self.animations.push(animation);
+        idx
+    }
+
+    /// Adds an explicit scene and returns its scene index.
+    ///
+    /// If no scenes are added explicitly, [`Self::build`] automatically synthesizes a default
+    /// scene containing all root nodes (nodes without a parent).
+    pub fn add_scene(&mut self, scene: GltfScene) -> usize {
+        let idx = self.scenes.len();
+        self.scenes.push(scene);
+        idx
+    }
+
+    /// Sets the default scene index.
+    pub fn set_default_scene(&mut self, scene_idx: usize) {
+        self.default_scene = Some(scene_idx);
+    }
+
+    /// Packs all added assets into a glTF 2.0 `.glb` binary byte vector.
+    pub fn build(&self) -> Result<Vec<u8>, GltfError> {
+        let mut state = PackState::new();
+        let mut root = Map::new();
+
+        // asset
+        let mut asset = Map::new();
+        asset.insert("version".to_string(), Value::from("2.0"));
+        asset.insert("generator".to_string(), Value::from("fero-gltf"));
+        root.insert("asset".to_string(), Value::Object(asset));
+
+        // images & 1:1 textures
+        if !self.images.is_empty() {
+            let mut images_json = Vec::with_capacity(self.images.len());
+            let mut textures_json = Vec::with_capacity(self.images.len());
+            for (i, img) in self.images.iter().enumerate() {
+                let bv = state.push_buffer_view(&img.encoded_bytes, None);
+                let mut obj = Map::new();
+                if let Some(ref name) = img.name {
+                    obj.insert("name".to_string(), Value::from(name.as_str()));
+                }
+                obj.insert("bufferView".to_string(), Value::from(bv));
+                obj.insert("mimeType".to_string(), Value::from(img.mime_type.as_str()));
+                images_json.push(Value::Object(obj));
+
+                let mut tex = Map::new();
+                tex.insert("source".to_string(), Value::from(i));
+                textures_json.push(Value::Object(tex));
+            }
+            root.insert("images".to_string(), Value::Array(images_json));
+            root.insert("textures".to_string(), Value::Array(textures_json));
+        }
+
+        // materials
+        if !self.materials.is_empty() {
+            let mut mats_json = Vec::with_capacity(self.materials.len());
+            for mat in self.materials.iter() {
+                mats_json.push(pack_material(mat));
+            }
+            root.insert("materials".to_string(), Value::Array(mats_json));
+        }
+
+        // meshes
+        if !self.meshes.is_empty() {
+            let mut meshes_json = Vec::with_capacity(self.meshes.len());
+            for mesh in self.meshes.iter() {
+                meshes_json.push(pack_mesh(&mut state, mesh));
+            }
+            root.insert("meshes".to_string(), Value::Array(meshes_json));
+        }
+
+        // nodes
+        if !self.nodes.is_empty() {
+            let mut nodes_json = Vec::with_capacity(self.nodes.len());
+            for node in self.nodes.iter() {
+                nodes_json.push(pack_node(node));
+            }
+            root.insert("nodes".to_string(), Value::Array(nodes_json));
+        }
+
+        // skins
+        if !self.skins.is_empty() {
+            let mut skins_json = Vec::with_capacity(self.skins.len());
+            for skin in self.skins.iter() {
+                skins_json.push(pack_skin(&mut state, skin));
+            }
+            root.insert("skins".to_string(), Value::Array(skins_json));
+        }
+
+        // animations
+        if !self.animations.is_empty() {
+            let mut anims_json = Vec::with_capacity(self.animations.len());
+            for anim in self.animations.iter() {
+                anims_json.push(pack_animation(&mut state, anim));
+            }
+            root.insert("animations".to_string(), Value::Array(anims_json));
+        }
+
+        // scenes
+        if !self.scenes.is_empty() {
+            let mut scenes_json = Vec::with_capacity(self.scenes.len());
+            for scene in self.scenes.iter() {
+                scenes_json.push(pack_scene(scene));
+            }
+            root.insert("scenes".to_string(), Value::Array(scenes_json));
+            let def = self.default_scene.unwrap_or(0);
+            root.insert("scene".to_string(), Value::from(def));
+        } else if !self.nodes.is_empty() {
+            let roots = compute_root_nodes(&self.nodes);
+            let scene = GltfScene {
+                name: None,
+                nodes: roots,
+            };
+            root.insert("scenes".to_string(), Value::Array(vec![pack_scene(&scene)]));
+            root.insert("scene".to_string(), Value::from(0usize));
+        }
+
+        // buffers, bufferViews, accessors
+        if !state.bin.is_empty() {
+            let mut buf_obj = Map::new();
+            buf_obj.insert("byteLength".to_string(), Value::from(state.bin.len()));
+            root.insert(
+                "buffers".to_string(),
+                Value::Array(vec![Value::Object(buf_obj)]),
+            );
+        }
+        if !state.buffer_views.is_empty() {
+            root.insert("bufferViews".to_string(), Value::Array(state.buffer_views));
+        }
+        if !state.accessors.is_empty() {
+            root.insert("accessors".to_string(), Value::Array(state.accessors));
+        }
+
+        let mut json_bytes = json::to_vec(&Value::Object(root))?;
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut bin_bytes = state.bin;
+        while bin_bytes.len() % 4 != 0 {
+            bin_bytes.push(0u8);
+        }
+
+        let has_bin = !bin_bytes.is_empty();
+        let total_len = 12 + 8 + json_bytes.len() + if has_bin { 8 + bin_bytes.len() } else { 0 };
+        let mut out = Vec::with_capacity(total_len);
+
+        // 12-byte GLB header
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        out.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+        // JSON chunk
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+
+        // Optional BIN chunk
+        if has_bin {
+            out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+            out.extend_from_slice(&bin_bytes);
+        }
+
+        Ok(out)
+    }
+}
+
+/// Serializes an entire [`GltfDocument`] into a glTF 2.0 `.glb` binary buffer.
+pub fn write_glb(doc: &GltfDocument) -> Result<Vec<u8>, GltfError> {
+    let mut builder = GlbBuilder::new();
+    for img in doc.images.iter() {
+        builder.add_image(img)?;
+    }
+    for mat in doc.materials.iter() {
+        builder.add_material(mat.clone());
+    }
+    for mesh in doc.meshes.iter() {
+        builder.add_mesh(mesh.clone());
+    }
+    for node in doc.nodes.iter() {
+        builder.add_node(node.clone());
+    }
+    for skin in doc.skins.iter() {
+        builder.add_skin(skin.clone());
+    }
+    for anim in doc.animations.iter() {
+        builder.add_animation(anim.clone());
+    }
+    for scene in doc.scenes.iter() {
+        builder.add_scene(scene.clone());
+    }
+    if let Some(def) = doc.default_scene {
+        builder.set_default_scene(def);
+    }
+    builder.build()
+}
+
+struct PackState {
+    bin: Vec<u8>,
+    buffer_views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+impl PackState {
+    fn new() -> PackState {
+        PackState {
+            bin: Vec::new(),
+            buffer_views: Vec::new(),
+            accessors: Vec::new(),
+        }
+    }
+
+    fn push_buffer_view(&mut self, bytes: &[u8], target: Option<u64>) -> usize {
+        while self.bin.len() % 4 != 0 {
+            self.bin.push(0u8);
+        }
+        let byte_offset = self.bin.len();
+        self.bin.extend_from_slice(bytes);
+        let idx = self.buffer_views.len();
+        let mut obj = Map::new();
+        obj.insert("buffer".to_string(), Value::from(0usize));
+        obj.insert("byteOffset".to_string(), Value::from(byte_offset));
+        obj.insert("byteLength".to_string(), Value::from(bytes.len()));
+        if let Some(t) = target {
+            obj.insert("target".to_string(), Value::from(t));
+        }
+        self.buffer_views.push(Value::Object(obj));
+        idx
+    }
+
+    fn push_accessor(
+        &mut self,
+        bytes: &[u8],
+        target: Option<u64>,
+        component_type: u64,
+        count: usize,
+        elem_type: &str,
+        min_max: Option<(Vec<f32>, Vec<f32>)>,
+    ) -> usize {
+        let bv = self.push_buffer_view(bytes, target);
+        let idx = self.accessors.len();
+        let mut obj = Map::new();
+        obj.insert("bufferView".to_string(), Value::from(bv));
+        obj.insert("componentType".to_string(), Value::from(component_type));
+        obj.insert("count".to_string(), Value::from(count));
+        obj.insert("type".to_string(), Value::from(elem_type));
+        if let Some((min_v, max_v)) = min_max {
+            obj.insert("min".to_string(), f32_slice_to_json(&min_v));
+            obj.insert("max".to_string(), f32_slice_to_json(&max_v));
+        }
+        self.accessors.push(Value::Object(obj));
+        idx
+    }
+
+    fn push_f32_scalar(&mut self, data: &[f32], include_bounds: bool) -> usize {
+        let mut raw = Vec::with_capacity(data.len() * 4);
+        for &v in data.iter() {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let min_max = if include_bounds && !data.is_empty() {
+            let mut lo = data[0];
+            let mut hi = data[0];
+            for &v in data.iter() {
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+            Some((vec![lo], vec![hi]))
+        } else {
+            None
+        };
+        self.push_accessor(&raw, None, COMP_FLOAT, data.len(), "SCALAR", min_max)
+    }
+
+    fn push_vec2(&mut self, data: &[[f32; 2]], target: Option<u64>) -> usize {
+        let mut raw = Vec::with_capacity(data.len() * 8);
+        for v in data.iter() {
+            raw.extend_from_slice(&v[0].to_le_bytes());
+            raw.extend_from_slice(&v[1].to_le_bytes());
+        }
+        self.push_accessor(&raw, target, COMP_FLOAT, data.len(), "VEC2", None)
+    }
+
+    fn push_vec3(&mut self, data: &[[f32; 3]], target: Option<u64>, include_bounds: bool) -> usize {
+        let mut raw = Vec::with_capacity(data.len() * 12);
+        for v in data.iter() {
+            raw.extend_from_slice(&v[0].to_le_bytes());
+            raw.extend_from_slice(&v[1].to_le_bytes());
+            raw.extend_from_slice(&v[2].to_le_bytes());
+        }
+        let min_max = if include_bounds && !data.is_empty() {
+            let mut lo = data[0];
+            let mut hi = data[0];
+            for v in data.iter() {
+                for c in 0..3 {
+                    if v[c] < lo[c] {
+                        lo[c] = v[c];
+                    }
+                    if v[c] > hi[c] {
+                        hi[c] = v[c];
+                    }
+                }
+            }
+            Some((lo.to_vec(), hi.to_vec()))
+        } else {
+            None
+        };
+        self.push_accessor(&raw, target, COMP_FLOAT, data.len(), "VEC3", min_max)
+    }
+
+    fn push_vec4(&mut self, data: &[[f32; 4]], target: Option<u64>) -> usize {
+        let mut raw = Vec::with_capacity(data.len() * 16);
+        for v in data.iter() {
+            raw.extend_from_slice(&v[0].to_le_bytes());
+            raw.extend_from_slice(&v[1].to_le_bytes());
+            raw.extend_from_slice(&v[2].to_le_bytes());
+            raw.extend_from_slice(&v[3].to_le_bytes());
+        }
+        self.push_accessor(&raw, target, COMP_FLOAT, data.len(), "VEC4", None)
+    }
+
+    fn push_u16_vec4(&mut self, data: &[[u16; 4]], target: Option<u64>) -> usize {
+        let mut raw = Vec::with_capacity(data.len() * 8);
+        for v in data.iter() {
+            raw.extend_from_slice(&v[0].to_le_bytes());
+            raw.extend_from_slice(&v[1].to_le_bytes());
+            raw.extend_from_slice(&v[2].to_le_bytes());
+            raw.extend_from_slice(&v[3].to_le_bytes());
+        }
+        self.push_accessor(&raw, target, COMP_USHORT, data.len(), "VEC4", None)
+    }
+
+    fn push_indices(&mut self, indices: &[u32]) -> usize {
+        let mut max_idx = 0u32;
+        for &i in indices.iter() {
+            if i > max_idx {
+                max_idx = i;
+            }
+        }
+        if max_idx <= 65534 {
+            let mut raw = Vec::with_capacity(indices.len() * 2);
+            for &i in indices.iter() {
+                raw.extend_from_slice(&(i as u16).to_le_bytes());
+            }
+            self.push_accessor(
+                &raw,
+                Some(TARGET_ELEMENT_ARRAY_BUFFER),
+                COMP_USHORT,
+                indices.len(),
+                "SCALAR",
+                None,
+            )
+        } else {
+            let mut raw = Vec::with_capacity(indices.len() * 4);
+            for &i in indices.iter() {
+                raw.extend_from_slice(&i.to_le_bytes());
+            }
+            self.push_accessor(
+                &raw,
+                Some(TARGET_ELEMENT_ARRAY_BUFFER),
+                COMP_UINT,
+                indices.len(),
+                "SCALAR",
+                None,
+            )
+        }
+    }
+
+    fn push_mat4(&mut self, mats: &[Mat4]) -> usize {
+        let mut raw = Vec::with_capacity(mats.len() * 64);
+        for m in mats.iter() {
+            for v in m.to_cols_array().iter() {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.push_accessor(&raw, None, COMP_FLOAT, mats.len(), "MAT4", None)
+    }
+}
+
+fn pack_material(mat: &GltfMaterial) -> Value {
+    let mut obj = Map::new();
+    if let Some(ref name) = mat.name {
+        obj.insert("name".to_string(), Value::from(name.as_str()));
+    }
+
+    let mut pbr = Map::new();
+    pbr.insert(
+        "baseColorFactor".to_string(),
+        f32_slice_to_json(&mat.base_color_factor),
+    );
+    pbr.insert(
+        "metallicFactor".to_string(),
+        Value::from(mat.metallic_factor),
+    );
+    pbr.insert(
+        "roughnessFactor".to_string(),
+        Value::from(mat.roughness_factor),
+    );
+    if let Some(tex) = mat.base_color_tex {
+        pbr.insert("baseColorTexture".to_string(), tex_info_json(tex));
+    }
+    if let Some(tex) = mat.metallic_roughness_tex {
+        pbr.insert("metallicRoughnessTexture".to_string(), tex_info_json(tex));
+    }
+    obj.insert("pbrMetallicRoughness".to_string(), Value::Object(pbr));
+
+    if let Some(tex) = mat.normal_tex {
+        let mut nt = Map::new();
+        nt.insert("index".to_string(), Value::from(tex));
+        if (mat.normal_scale - 1.0).abs() > 1e-6 {
+            nt.insert("scale".to_string(), Value::from(mat.normal_scale));
+        }
+        obj.insert("normalTexture".to_string(), Value::Object(nt));
+    }
+    if let Some(tex) = mat.occlusion_tex {
+        let mut ot = Map::new();
+        ot.insert("index".to_string(), Value::from(tex));
+        if (mat.occlusion_strength - 1.0).abs() > 1e-6 {
+            ot.insert("strength".to_string(), Value::from(mat.occlusion_strength));
+        }
+        obj.insert("occlusionTexture".to_string(), Value::Object(ot));
+    }
+    if let Some(tex) = mat.emissive_tex {
+        obj.insert("emissiveTexture".to_string(), tex_info_json(tex));
+    }
+    if mat.emissive_factor != [0.0, 0.0, 0.0] {
+        obj.insert(
+            "emissiveFactor".to_string(),
+            f32_slice_to_json(&mat.emissive_factor),
+        );
+    }
+    if mat.alpha_mode != AlphaMode::Opaque {
+        obj.insert(
+            "alphaMode".to_string(),
+            Value::from(mat.alpha_mode.as_gltf_str()),
+        );
+    }
+    if mat.alpha_mode == AlphaMode::Mask && (mat.alpha_cutoff - 0.5).abs() > 1e-6 {
+        obj.insert("alphaCutoff".to_string(), Value::from(mat.alpha_cutoff));
+    }
+    if mat.double_sided {
+        obj.insert("doubleSided".to_string(), Value::from(true));
+    }
+    Value::Object(obj)
+}
+
+fn tex_info_json(index: usize) -> Value {
+    let mut obj = Map::new();
+    obj.insert("index".to_string(), Value::from(index));
+    Value::Object(obj)
+}
+
+fn pack_mesh(state: &mut PackState, mesh: &GltfMesh) -> Value {
+    let mut obj = Map::new();
+    if let Some(ref name) = mesh.name {
+        obj.insert("name".to_string(), Value::from(name.as_str()));
+    }
+    let mut prims_json = Vec::with_capacity(mesh.primitives.len());
+    for prim in mesh.primitives.iter() {
+        let mut p_obj = Map::new();
+        let mut attrs = Map::new();
+        if !prim.positions.is_empty() {
+            let acc = state.push_vec3(&prim.positions, Some(TARGET_ARRAY_BUFFER), true);
+            attrs.insert("POSITION".to_string(), Value::from(acc));
+        }
+        if !prim.normals.is_empty() {
+            let acc = state.push_vec3(&prim.normals, Some(TARGET_ARRAY_BUFFER), false);
+            attrs.insert("NORMAL".to_string(), Value::from(acc));
+        }
+        if !prim.tangents.is_empty() {
+            let acc = state.push_vec4(&prim.tangents, Some(TARGET_ARRAY_BUFFER));
+            attrs.insert("TANGENT".to_string(), Value::from(acc));
+        }
+        if !prim.uvs.is_empty() {
+            let acc = state.push_vec2(&prim.uvs, Some(TARGET_ARRAY_BUFFER));
+            attrs.insert("TEXCOORD_0".to_string(), Value::from(acc));
+        }
+        if !prim.colors.is_empty() {
+            let acc = state.push_vec4(&prim.colors, Some(TARGET_ARRAY_BUFFER));
+            attrs.insert("COLOR_0".to_string(), Value::from(acc));
+        }
+        if !prim.joints.is_empty() {
+            let acc = state.push_u16_vec4(&prim.joints, Some(TARGET_ARRAY_BUFFER));
+            attrs.insert("JOINTS_0".to_string(), Value::from(acc));
+        }
+        if !prim.weights.is_empty() {
+            let acc = state.push_vec4(&prim.weights, Some(TARGET_ARRAY_BUFFER));
+            attrs.insert("WEIGHTS_0".to_string(), Value::from(acc));
+        }
+        p_obj.insert("attributes".to_string(), Value::Object(attrs));
+
+        if !prim.indices.is_empty() {
+            let acc = state.push_indices(&prim.indices);
+            p_obj.insert("indices".to_string(), Value::from(acc));
+        }
+        if let Some(mat) = prim.material {
+            p_obj.insert("material".to_string(), Value::from(mat));
+        }
+        if prim.mode != PrimitiveMode::Triangles {
+            p_obj.insert("mode".to_string(), Value::from(prim.mode.to_gltf()));
+        }
+        prims_json.push(Value::Object(p_obj));
+    }
+    obj.insert("primitives".to_string(), Value::Array(prims_json));
+    Value::Object(obj)
+}
+
+fn pack_node(node: &GltfNode) -> Value {
+    let mut obj = Map::new();
+    if let Some(ref name) = node.name {
+        obj.insert("name".to_string(), Value::from(name.as_str()));
+    }
+    if let Some(mesh) = node.mesh {
+        obj.insert("mesh".to_string(), Value::from(mesh));
+    }
+    if let Some(skin) = node.skin {
+        obj.insert("skin".to_string(), Value::from(skin));
+    }
+    if !node.children.is_empty() {
+        let arr: Vec<Value> = node.children.iter().map(|&c| Value::from(c)).collect();
+        obj.insert("children".to_string(), Value::Array(arr));
+    }
+    if let Some(m) = node.matrix {
+        let cols = m.to_cols_array();
+        obj.insert("matrix".to_string(), f32_slice_to_json(&cols));
+    } else {
+        if node.translation != [0.0, 0.0, 0.0] {
+            obj.insert(
+                "translation".to_string(),
+                f32_slice_to_json(&node.translation),
+            );
+        }
+        if node.rotation != [0.0, 0.0, 0.0, 1.0] {
+            obj.insert("rotation".to_string(), f32_slice_to_json(&node.rotation));
+        }
+        if node.scale != [1.0, 1.0, 1.0] {
+            obj.insert("scale".to_string(), f32_slice_to_json(&node.scale));
+        }
+    }
+    Value::Object(obj)
+}
+
+fn pack_skin(state: &mut PackState, skin: &GltfSkin) -> Value {
+    let mut obj = Map::new();
+    if let Some(ref name) = skin.name {
+        obj.insert("name".to_string(), Value::from(name.as_str()));
+    }
+    if let Some(skel) = skin.skeleton {
+        obj.insert("skeleton".to_string(), Value::from(skel));
+    }
+    let joints_json: Vec<Value> = skin.joints.iter().map(|&j| Value::from(j)).collect();
+    obj.insert("joints".to_string(), Value::Array(joints_json));
+    if !skin.inverse_bind_matrices.is_empty() {
+        let acc = state.push_mat4(&skin.inverse_bind_matrices);
+        obj.insert("inverseBindMatrices".to_string(), Value::from(acc));
+    }
+    Value::Object(obj)
+}
+
+fn pack_animation(state: &mut PackState, anim: &GltfAnimation) -> Value {
+    let mut obj = Map::new();
+    if let Some(ref name) = anim.name {
+        obj.insert("name".to_string(), Value::from(name.as_str()));
+    }
+    let mut samplers_json = Vec::with_capacity(anim.samplers.len());
+    for s in anim.samplers.iter() {
+        let in_acc = state.push_f32_scalar(&s.inputs, true);
+        let out_acc = match &s.outputs {
+            AnimOutputs::Vec3(v) => state.push_vec3(v, None, false),
+            AnimOutputs::Quat(v) => state.push_vec4(v, None),
+            AnimOutputs::Scalar(v) => state.push_f32_scalar(v, false),
+        };
+        let mut s_obj = Map::new();
+        s_obj.insert("input".to_string(), Value::from(in_acc));
+        s_obj.insert("output".to_string(), Value::from(out_acc));
+        if s.interpolation != Interpolation::Linear {
+            s_obj.insert(
+                "interpolation".to_string(),
+                Value::from(s.interpolation.as_gltf_str()),
+            );
+        }
+        samplers_json.push(Value::Object(s_obj));
+    }
+    obj.insert("samplers".to_string(), Value::Array(samplers_json));
+
+    let mut channels_json = Vec::with_capacity(anim.channels.len());
+    for c in anim.channels.iter() {
+        let mut target = Map::new();
+        target.insert("node".to_string(), Value::from(c.target_node));
+        target.insert("path".to_string(), Value::from(c.property.as_gltf_str()));
+        let mut c_obj = Map::new();
+        c_obj.insert("sampler".to_string(), Value::from(c.sampler));
+        c_obj.insert("target".to_string(), Value::Object(target));
+        channels_json.push(Value::Object(c_obj));
+    }
+    obj.insert("channels".to_string(), Value::Array(channels_json));
+    Value::Object(obj)
+}
+
+fn pack_scene(scene: &GltfScene) -> Value {
+    let mut obj = Map::new();
+    if let Some(ref name) = scene.name {
+        obj.insert("name".to_string(), Value::from(name.as_str()));
+    }
+    let arr: Vec<Value> = scene.nodes.iter().map(|&n| Value::from(n)).collect();
+    obj.insert("nodes".to_string(), Value::Array(arr));
+    Value::Object(obj)
+}
+
+fn compute_root_nodes(nodes: &[GltfNode]) -> Vec<usize> {
+    let n = nodes.len();
+    let mut has_parent = vec![false; n];
+    for node in nodes.iter() {
+        for &c in node.children.iter() {
+            if c < n {
+                has_parent[c] = true;
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    for i in 0..n {
+        if !has_parent[i] {
+            roots.push(i);
+        }
+    }
+    roots
+}
+
+fn f32_slice_to_json(vals: &[f32]) -> Value {
+    let mut arr = Vec::with_capacity(vals.len());
+    for &v in vals.iter() {
+        arr.push(Value::from(v));
+    }
+    Value::Array(arr)
+}

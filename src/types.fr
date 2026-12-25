@@ -1,0 +1,784 @@
+//! Core data types and error definitions for glTF 2.0 documents.
+
+use std::{fmt, path::Path};
+
+use math::{Mat4, Quat, Vec3};
+
+/// Error returned when loading, decoding, or building a glTF 2.0 / GLB asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GltfError {
+    /// Invalid or truncated GLB binary header.
+    InvalidHeader(String),
+    /// Malformed or out-of-bounds GLB chunk.
+    InvalidChunk(String),
+    /// Invalid JSON syntax or glTF 2.0 schema violation.
+    Json(String),
+    /// Invalid buffer, bufferView, accessor, index, attribute, or URI data.
+    InvalidData(String),
+    /// Valid syntax but an unsupported glTF 2.0 feature or format.
+    Unsupported(String),
+    /// Failed to decode or encode an embedded or external image.
+    Image(String),
+    /// Filesystem I/O failure while reading a `.gltf`, `.glb`, or external resource.
+    Io(String),
+}
+
+impl fmt::Display for GltfError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            GltfError::InvalidHeader(msg) => write!(f, "gltf invalid header: {}", msg),
+            GltfError::InvalidChunk(msg) => write!(f, "gltf invalid chunk: {}", msg),
+            GltfError::Json(msg) => write!(f, "gltf json error: {}", msg),
+            GltfError::InvalidData(msg) => write!(f, "gltf invalid data: {}", msg),
+            GltfError::Unsupported(msg) => write!(f, "gltf unsupported: {}", msg),
+            GltfError::Image(msg) => write!(f, "gltf image error: {}", msg),
+            GltfError::Io(msg) => write!(f, "gltf io error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for GltfError {}
+
+impl From<std::io::Error> for GltfError {
+    fn from(err: std::io::Error) -> GltfError {
+        GltfError::Io(err.to_string())
+    }
+}
+
+impl From<json::Error> for GltfError {
+    fn from(err: json::Error) -> GltfError {
+        GltfError::Json(err.to_string())
+    }
+}
+
+impl From<image::ImageError> for GltfError {
+    fn from(err: image::ImageError) -> GltfError {
+        GltfError::Image(err.to_string())
+    }
+}
+
+/// Geometry topology mode of a [`GltfPrimitive`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PrimitiveMode {
+    /// Individual points (glTF mode `0`).
+    Points,
+    /// Independent line segments (glTF mode `1`).
+    Lines,
+    /// Closed line loop (glTF mode `2`).
+    LineLoop,
+    /// Connected line strip (glTF mode `3`).
+    LineStrip,
+    /// Independent triangles (glTF mode `4`, default).
+    Triangles,
+    /// Connected triangle strip (glTF mode `5`).
+    TriangleStrip,
+    /// Triangle fan (glTF mode `6`).
+    TriangleFan,
+}
+
+impl Default for PrimitiveMode {
+    fn default() -> PrimitiveMode {
+        PrimitiveMode::Triangles
+    }
+}
+
+impl PrimitiveMode {
+    /// Converts a glTF integer topology code into a [`PrimitiveMode`].
+    pub fn from_gltf(code: u64) -> Option<PrimitiveMode> {
+        match code {
+            0 => Some(PrimitiveMode::Points),
+            1 => Some(PrimitiveMode::Lines),
+            2 => Some(PrimitiveMode::LineLoop),
+            3 => Some(PrimitiveMode::LineStrip),
+            4 => Some(PrimitiveMode::Triangles),
+            5 => Some(PrimitiveMode::TriangleStrip),
+            6 => Some(PrimitiveMode::TriangleFan),
+            _ => None,
+        }
+    }
+
+    /// Converts this topology mode to its glTF 2.0 integer code.
+    pub fn to_gltf(self) -> u64 {
+        match self {
+            PrimitiveMode::Points => 0,
+            PrimitiveMode::Lines => 1,
+            PrimitiveMode::LineLoop => 2,
+            PrimitiveMode::LineStrip => 3,
+            PrimitiveMode::Triangles => 4,
+            PrimitiveMode::TriangleStrip => 5,
+            PrimitiveMode::TriangleFan => 6,
+        }
+    }
+}
+
+/// Alpha rendering mode for a [`GltfMaterial`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AlphaMode {
+    /// Fully opaque surface; alpha channel is ignored.
+    Opaque,
+    /// Binary alpha cutout using [`GltfMaterial::alpha_cutoff`].
+    Mask,
+    /// Standard alpha blending.
+    Blend,
+}
+
+impl Default for AlphaMode {
+    fn default() -> AlphaMode {
+        AlphaMode::Opaque
+    }
+}
+
+impl AlphaMode {
+    /// Parses a glTF `alphaMode` string (`"OPAQUE"`, `"MASK"`, `"BLEND"`).
+    pub fn from_gltf(s: &str) -> Option<AlphaMode> {
+        match s {
+            "OPAQUE" => Some(AlphaMode::Opaque),
+            "MASK" => Some(AlphaMode::Mask),
+            "BLEND" => Some(AlphaMode::Blend),
+            _ => None,
+        }
+    }
+
+    /// Returns the glTF 2.0 string representation of this alpha mode.
+    pub fn as_gltf_str(self) -> &'static str {
+        match self {
+            AlphaMode::Opaque => "OPAQUE",
+            AlphaMode::Mask => "MASK",
+            AlphaMode::Blend => "BLEND",
+        }
+    }
+}
+
+/// A decoded glTF 2.0 document containing geometry, PBR materials, RGBA images,
+/// scene hierarchy nodes, skins, and keyframe animations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfDocument {
+    /// All meshes in the document.
+    pub meshes: Vec<GltfMesh>,
+    /// All PBR materials in the document.
+    pub materials: Vec<GltfMaterial>,
+    /// All decoded RGBA8 images in the document.
+    pub images: Vec<GltfImage>,
+    /// All scene graph nodes in the document.
+    pub nodes: Vec<GltfNode>,
+    /// All skeletal skins in the document.
+    pub skins: Vec<GltfSkin>,
+    /// All keyframe animations in the document.
+    pub animations: Vec<GltfAnimation>,
+    /// All scenes declared in the document.
+    pub scenes: Vec<GltfScene>,
+    /// Optional index of the default scene in [`Self::scenes`].
+    pub default_scene: Option<usize>,
+}
+
+impl GltfDocument {
+    /// Decodes a glTF 2.0 document from a `.glb` binary buffer in memory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use gltf::{GlbBuilder, GltfDocument, GltfPrimitive};
+    ///
+    /// let mut builder = GlbBuilder::new();
+    /// builder.add_primitive_mesh(
+    ///     Some("Tri".to_string()),
+    ///     GltfPrimitive {
+    ///         positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    ///         indices: vec![0, 1, 2],
+    ///         ..GltfPrimitive::default()
+    ///     },
+    /// );
+    /// let glb = builder.build().unwrap();
+    /// let doc = GltfDocument::from_glb(&glb).unwrap();
+    /// assert_eq!(doc.meshes.len(), 1);
+    /// ```
+    pub fn from_glb(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
+        crate::parser::load_glb(bytes)
+    }
+
+    /// Decodes a glTF 2.0 document from raw `.gltf` JSON bytes in memory (supporting embedded
+    /// base64 data URIs).
+    pub fn from_gltf_slice(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
+        crate::parser::load_gltf_slice(bytes)
+    }
+
+    /// Loads a glTF 2.0 document from a `.glb` or `.gltf` file on disk.
+    ///
+    /// For `.gltf` files, relative external `.bin` buffers and image URIs are resolved
+    /// against the parent directory of `path`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use std::path::Path;
+    ///
+    /// use gltf::GltfDocument;
+    ///
+    /// let doc = GltfDocument::from_file(Path::new("assets/character.glb")).unwrap();
+    /// let _worlds = doc.world_transforms();
+    /// ```
+    pub fn from_file(path: &Path) -> Result<GltfDocument, GltfError> {
+        crate::parser::load_file(path)
+    }
+
+    /// Serializes this document into a glTF 2.0 `.glb` binary buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use gltf::{GlbBuilder, GltfDocument};
+    ///
+    /// let glb = GlbBuilder::new().build().unwrap();
+    /// let doc = GltfDocument::from_glb(&glb).unwrap();
+    /// let repacked = doc.to_glb().unwrap();
+    /// assert_eq!(GltfDocument::from_glb(&repacked).unwrap(), doc);
+    /// ```
+    pub fn to_glb(&self) -> Result<Vec<u8>, GltfError> {
+        crate::builder::write_glb(self)
+    }
+
+    /// Computes the world-space transform matrix for every node in [`Self::nodes`].
+    ///
+    /// Parent-child transforms compose as `world_child = world_parent * child.local_matrix()`.
+    /// Handles multi-root graphs, disconnected subtrees, and safely breaks cycles if present.
+    pub fn world_transforms(&self) -> Vec<Mat4> {
+        let n = self.nodes.len();
+        let mut world = vec![Mat4::IDENTITY; n];
+        if n == 0 {
+            return world;
+        }
+
+        let mut has_parent = vec![false; n];
+        for node in self.nodes.iter() {
+            for &child in node.children.iter() {
+                if child < n {
+                    has_parent[child] = true;
+                }
+            }
+        }
+
+        let mut visited = vec![false; n];
+        for i in 0..n {
+            if !has_parent[i] && !visited[i] {
+                self.compute_world_recursive(i, Mat4::IDENTITY, &mut world, &mut visited);
+            }
+        }
+        // Visit any nodes in disconnected cycles so every slot gets a valid transform.
+        for i in 0..n {
+            if !visited[i] {
+                self.compute_world_recursive(i, Mat4::IDENTITY, &mut world, &mut visited);
+            }
+        }
+        world
+    }
+
+    fn compute_world_recursive(
+        &self,
+        node_idx: usize,
+        parent_world: Mat4,
+        world: &mut [Mat4],
+        visited: &mut [bool],
+    ) {
+        if node_idx >= self.nodes.len() || visited[node_idx] {
+            return;
+        }
+        visited[node_idx] = true;
+        let current = parent_world * self.nodes[node_idx].local_matrix();
+        world[node_idx] = current;
+        for &child in self.nodes[node_idx].children.iter() {
+            self.compute_world_recursive(child, current, world, visited);
+        }
+    }
+}
+
+/// A named scene listing its root node indices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GltfScene {
+    /// Optional scene name.
+    pub name: Option<String>,
+    /// Indices of root nodes in [`GltfDocument::nodes`].
+    pub nodes: Vec<usize>,
+}
+
+/// A mesh composed of one or more renderable [`GltfPrimitive`] parts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfMesh {
+    /// Optional mesh name.
+    pub name: Option<String>,
+    /// Primitives belonging to this mesh.
+    pub primitives: Vec<GltfPrimitive>,
+}
+
+/// Decoded vertex attributes and indices for a single mesh primitive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfPrimitive {
+    /// Vertex positions (`POSITION`).
+    pub positions: Vec<[f32; 3]>,
+    /// Vertex normals (`NORMAL`).
+    pub normals: Vec<[f32; 3]>,
+    /// Vertex tangents (`TANGENT`), with handedness sign in `w`.
+    pub tangents: Vec<[f32; 4]>,
+    /// Primary texture coordinates (`TEXCOORD_0`).
+    pub uvs: Vec<[f32; 2]>,
+    /// Primary vertex colors (`COLOR_0`), expanded to RGBA (`w = 1.0` for `VEC3`).
+    pub colors: Vec<[f32; 4]>,
+    /// Skeletal skin joint indices (`JOINTS_0`).
+    pub joints: Vec<[u16; 4]>,
+    /// Skeletal skin joint weights (`WEIGHTS_0`).
+    pub weights: Vec<[f32; 4]>,
+    /// Triangle/primitive vertex indices (empty if non-indexed).
+    pub indices: Vec<u32>,
+    /// Optional index into [`GltfDocument::materials`].
+    pub material: Option<usize>,
+    /// Topology mode (defaults to [`PrimitiveMode::Triangles`]).
+    pub mode: PrimitiveMode,
+}
+
+/// A glTF 2.0 PBR metallic-roughness material.
+///
+/// Texture index fields (`base_color_tex`, `metallic_roughness_tex`, `normal_tex`,
+/// `emissive_tex`, `occlusion_tex`) are resolved through the glTF `textures` array
+/// and index directly into [`GltfDocument::images`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfMaterial {
+    /// Optional material name.
+    pub name: Option<String>,
+    /// Base color RGBA factor (linear space), default `[1.0, 1.0, 1.0, 1.0]`.
+    pub base_color_factor: [f32; 4],
+    /// Metallic factor in `[0.0, 1.0]`, default `1.0`.
+    pub metallic_factor: f32,
+    /// Roughness factor in `[0.0, 1.0]`, default `1.0`.
+    pub roughness_factor: f32,
+    /// Emissive RGB factor, default `[0.0, 0.0, 0.0]`.
+    pub emissive_factor: [f32; 3],
+    /// Alpha compositing mode, default [`AlphaMode::Opaque`].
+    pub alpha_mode: AlphaMode,
+    /// Alpha threshold used when `alpha_mode == AlphaMode::Mask`, default `0.5`.
+    pub alpha_cutoff: f32,
+    /// Whether back-face culling is disabled, default `false`.
+    pub double_sided: bool,
+    /// Scale multiplier for the normal map, default `1.0`.
+    pub normal_scale: f32,
+    /// Strength multiplier for the occlusion map, default `1.0`.
+    pub occlusion_strength: f32,
+    /// Optional index into [`GltfDocument::images`] for the base color texture.
+    pub base_color_tex: Option<usize>,
+    /// Optional index into [`GltfDocument::images`] for the metallic-roughness texture.
+    pub metallic_roughness_tex: Option<usize>,
+    /// Optional index into [`GltfDocument::images`] for the tangent-space normal map.
+    pub normal_tex: Option<usize>,
+    /// Optional index into [`GltfDocument::images`] for the emissive texture.
+    pub emissive_tex: Option<usize>,
+    /// Optional index into [`GltfDocument::images`] for the ambient occlusion texture.
+    pub occlusion_tex: Option<usize>,
+}
+
+impl Default for GltfMaterial {
+    fn default() -> GltfMaterial {
+        GltfMaterial {
+            name: None,
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            base_color_tex: None,
+            metallic_roughness_tex: None,
+            normal_tex: None,
+            emissive_tex: None,
+            occlusion_tex: None,
+        }
+    }
+}
+
+/// A decoded 8-bit RGBA raster image ready for GPU texture upload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GltfImage {
+    /// Optional image name.
+    pub name: Option<String>,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Row-major RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+/// A node in the glTF 2.0 scene hierarchy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfNode {
+    /// Optional node name.
+    pub name: Option<String>,
+    /// Optional index into [`GltfDocument::meshes`].
+    pub mesh: Option<usize>,
+    /// Optional index into [`GltfDocument::skins`].
+    pub skin: Option<usize>,
+    /// Indices of child nodes in [`GltfDocument::nodes`].
+    pub children: Vec<usize>,
+    /// Local translation `[x, y, z]`.
+    pub translation: [f32; 3],
+    /// Local rotation unit quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Local non-uniform scale `[sx, sy, sz]`.
+    pub scale: [f32; 3],
+    /// Optional explicit local 4x4 column-major transform matrix.
+    ///
+    /// When `Some`, [`Self::local_matrix`] returns this matrix directly instead of composing TRS.
+    pub matrix: Option<Mat4>,
+}
+
+impl Default for GltfNode {
+    fn default() -> GltfNode {
+        GltfNode {
+            name: None,
+            mesh: None,
+            skin: None,
+            children: Vec::new(),
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            matrix: None,
+        }
+    }
+}
+
+impl GltfNode {
+    /// Returns this node's local transform matrix (`matrix` if specified, otherwise `T * R * S`).
+    pub fn local_matrix(&self) -> Mat4 {
+        if let Some(m) = self.matrix {
+            return m;
+        }
+        let raw_q = Quat::from_array(self.rotation);
+        let q = if raw_q.length_squared() > 0.0 {
+            raw_q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        Mat4::from_scale_rotation_translation(
+            Vec3::from_array(self.scale),
+            q,
+            Vec3::from_array(self.translation),
+        )
+    }
+}
+
+/// Skeletal skinning binding between mesh vertices and hierarchy joint nodes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfSkin {
+    /// Optional skin name.
+    pub name: Option<String>,
+    /// Joint node indices into [`GltfDocument::nodes`].
+    pub joints: Vec<usize>,
+    /// Optional skeleton root node index into [`GltfDocument::nodes`].
+    pub skeleton: Option<usize>,
+    /// Inverse bind matrices, one per joint (column-major).
+    pub inverse_bind_matrices: Vec<Mat4>,
+}
+
+/// Animation keyframe interpolation mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Interpolation {
+    /// Constant hold until the next keyframe (`"STEP"`).
+    Step,
+    /// Linear / spherical linear interpolation (`"LINEAR"`).
+    Linear,
+    /// Cubic Hermite spline interpolation with in/out tangents (`"CUBICSPLINE"`).
+    CubicSpline,
+}
+
+impl Default for Interpolation {
+    fn default() -> Interpolation {
+        Interpolation::Linear
+    }
+}
+
+impl Interpolation {
+    /// Parses a glTF interpolation string (`"STEP"`, `"LINEAR"`, `"CUBICSPLINE"`).
+    pub fn from_gltf(s: &str) -> Option<Interpolation> {
+        match s {
+            "STEP" => Some(Interpolation::Step),
+            "LINEAR" => Some(Interpolation::Linear),
+            "CUBICSPLINE" => Some(Interpolation::CubicSpline),
+            _ => None,
+        }
+    }
+
+    /// Returns the glTF 2.0 string representation of this interpolation mode.
+    pub fn as_gltf_str(self) -> &'static str {
+        match self {
+            Interpolation::Step => "STEP",
+            Interpolation::Linear => "LINEAR",
+            Interpolation::CubicSpline => "CUBICSPLINE",
+        }
+    }
+}
+
+/// Target node property driven by an animation channel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AnimProperty {
+    /// Node translation (`"translation"`).
+    Translation,
+    /// Node rotation quaternion (`"rotation"`).
+    Rotation,
+    /// Node scale (`"scale"`).
+    Scale,
+    /// Morph target weights (`"weights"`).
+    Weights,
+}
+
+impl AnimProperty {
+    /// Parses a glTF channel target path (`"translation"`, `"rotation"`, `"scale"`, `"weights"`).
+    pub fn from_gltf(s: &str) -> Option<AnimProperty> {
+        match s {
+            "translation" => Some(AnimProperty::Translation),
+            "rotation" => Some(AnimProperty::Rotation),
+            "scale" => Some(AnimProperty::Scale),
+            "weights" => Some(AnimProperty::Weights),
+            _ => None,
+        }
+    }
+
+    /// Returns the glTF 2.0 channel target path string.
+    pub fn as_gltf_str(self) -> &'static str {
+        match self {
+            AnimProperty::Translation => "translation",
+            AnimProperty::Rotation => "rotation",
+            AnimProperty::Scale => "scale",
+            AnimProperty::Weights => "weights",
+        }
+    }
+}
+
+/// Typed keyframe output values for a [`GltfAnimSampler`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnimOutputs {
+    /// 3D vector keyframes (`translation` or `scale`).
+    ///
+    /// For [`Interpolation::CubicSpline`], each keyframe consists of 3 consecutive entries:
+    /// `[in_tangent, value, out_tangent]`.
+    Vec3(Vec<[f32; 3]>),
+    /// Quaternion `[x, y, z, w]` keyframes (`rotation`).
+    ///
+    /// For [`Interpolation::CubicSpline`], each keyframe consists of 3 consecutive entries:
+    /// `[in_tangent, value, out_tangent]`.
+    Quat(Vec<[f32; 4]>),
+    /// Scalar keyframes (`weights`).
+    Scalar(Vec<f32>),
+}
+
+impl Default for AnimOutputs {
+    fn default() -> AnimOutputs {
+        AnimOutputs::Vec3(Vec::new())
+    }
+}
+
+/// Keyframe animation sampler pairing timestamps with output values and interpolation mode.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfAnimSampler {
+    /// Interpolation algorithm between keyframes.
+    pub interpolation: Interpolation,
+    /// Monotonically increasing keyframe timestamps in seconds.
+    pub inputs: Vec<f32>,
+    /// Keyframe output values corresponding to [`Self::inputs`].
+    pub outputs: AnimOutputs,
+}
+
+impl GltfAnimSampler {
+    /// Returns the duration of this sampler (last timestamp, or `0.0` if empty).
+    pub fn duration(&self) -> f32 {
+        match self.inputs.last() {
+            Some(&t) => t,
+            None => 0.0,
+        }
+    }
+
+    /// Evaluates a `Vec3` sampler at `time` (clamped to the keyframe range).
+    pub fn sample_vec3(&self, time: f32) -> Option<[f32; 3]> {
+        let AnimOutputs::Vec3(values) = &self.outputs else {
+            return None;
+        };
+        let n = self.inputs.len();
+        if n == 0 {
+            return None;
+        }
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let required = if cubic { n * 3 } else { n };
+        if values.len() < required {
+            return None;
+        }
+        if n == 1 || time <= self.inputs[0] {
+            return Some(if cubic { values[1] } else { values[0] });
+        }
+        if time >= self.inputs[n - 1] {
+            return Some(if cubic {
+                values[(n - 1) * 3 + 1]
+            } else {
+                values[n - 1]
+            });
+        }
+        let i = find_keyframe_index(&self.inputs, time);
+        match self.interpolation {
+            Interpolation::Step => Some(values[i]),
+            Interpolation::Linear => {
+                let t0 = self.inputs[i];
+                let t1 = self.inputs[i + 1];
+                let dt = t1 - t0;
+                let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
+                let a = values[i];
+                let b = values[i + 1];
+                Some([
+                    a[0] + (b[0] - a[0]) * s,
+                    a[1] + (b[1] - a[1]) * s,
+                    a[2] + (b[2] - a[2]) * s,
+                ])
+            }
+            Interpolation::CubicSpline => {
+                let t0 = self.inputs[i];
+                let t1 = self.inputs[i + 1];
+                let dt = t1 - t0;
+                let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
+                let v0 = values[i * 3 + 1];
+                let b0 = values[i * 3 + 2];
+                let a1 = values[(i + 1) * 3];
+                let v1 = values[(i + 1) * 3 + 1];
+                Some([
+                    hermite(v0[0], b0[0], a1[0], v1[0], dt, s),
+                    hermite(v0[1], b0[1], a1[1], v1[1], dt, s),
+                    hermite(v0[2], b0[2], a1[2], v1[2], dt, s),
+                ])
+            }
+        }
+    }
+
+    /// Evaluates a quaternion (`Rotation`) sampler at `time` (clamped to the keyframe range).
+    pub fn sample_quat(&self, time: f32) -> Option<Quat> {
+        let AnimOutputs::Quat(values) = &self.outputs else {
+            return None;
+        };
+        let n = self.inputs.len();
+        if n == 0 {
+            return None;
+        }
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let required = if cubic { n * 3 } else { n };
+        if values.len() < required {
+            return None;
+        }
+        if n == 1 || time <= self.inputs[0] {
+            let raw = if cubic { values[1] } else { values[0] };
+            return Some(normalize_quat_arr(raw));
+        }
+        if time >= self.inputs[n - 1] {
+            let raw = if cubic {
+                values[(n - 1) * 3 + 1]
+            } else {
+                values[n - 1]
+            };
+            return Some(normalize_quat_arr(raw));
+        }
+        let i = find_keyframe_index(&self.inputs, time);
+        match self.interpolation {
+            Interpolation::Step => Some(normalize_quat_arr(values[i])),
+            Interpolation::Linear => {
+                let t0 = self.inputs[i];
+                let t1 = self.inputs[i + 1];
+                let dt = t1 - t0;
+                let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
+                let q0 = normalize_quat_arr(values[i]);
+                let q1 = normalize_quat_arr(values[i + 1]);
+                Some(q0.slerp(q1, s))
+            }
+            Interpolation::CubicSpline => {
+                let t0 = self.inputs[i];
+                let t1 = self.inputs[i + 1];
+                let dt = t1 - t0;
+                let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
+                let v0 = values[i * 3 + 1];
+                let b0 = values[i * 3 + 2];
+                let a1 = values[(i + 1) * 3];
+                let v1 = values[(i + 1) * 3 + 1];
+                let raw = [
+                    hermite(v0[0], b0[0], a1[0], v1[0], dt, s),
+                    hermite(v0[1], b0[1], a1[1], v1[1], dt, s),
+                    hermite(v0[2], b0[2], a1[2], v1[2], dt, s),
+                    hermite(v0[3], b0[3], a1[3], v1[3], dt, s),
+                ];
+                Some(normalize_quat_arr(raw))
+            }
+        }
+    }
+}
+
+/// Connects a [`GltfAnimSampler`] to a specific node and transform property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GltfAnimChannel {
+    /// Index into [`GltfAnimation::samplers`].
+    pub sampler: usize,
+    /// Index into [`GltfDocument::nodes`].
+    pub target_node: usize,
+    /// Target transform property on the node.
+    pub property: AnimProperty,
+}
+
+/// A named keyframe animation clip.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfAnimation {
+    /// Optional animation clip name.
+    pub name: Option<String>,
+    /// Channels binding samplers to node properties.
+    pub channels: Vec<GltfAnimChannel>,
+    /// Keyframe samplers used by this animation.
+    pub samplers: Vec<GltfAnimSampler>,
+}
+
+impl GltfAnimation {
+    /// Returns the maximum timestamp across all samplers in this animation.
+    pub fn duration(&self) -> f32 {
+        let mut max_t = 0.0f32;
+        for s in self.samplers.iter() {
+            let d = s.duration();
+            if d > max_t {
+                max_t = d;
+            }
+        }
+        max_t
+    }
+}
+
+fn find_keyframe_index(inputs: &[f32], time: f32) -> usize {
+    let mut lo = 0usize;
+    let mut hi = inputs.len() - 1;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if inputs[mid] <= time {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[inline]
+fn hermite(v0: f32, b0: f32, a1: f32, v1: f32, dt: f32, s: f32) -> f32 {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    (2.0 * s3 - 3.0 * s2 + 1.0) * v0
+        + dt * (s3 - 2.0 * s2 + s) * b0
+        + (-2.0 * s3 + 3.0 * s2) * v1
+        + dt * (s3 - s2) * a1
+}
+
+#[inline]
+fn normalize_quat_arr(a: [f32; 4]) -> Quat {
+    let q = Quat::from_array(a);
+    if q.length_squared() > 0.0 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}

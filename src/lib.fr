@@ -1,0 +1,59 @@
+//! Pure-Fero glTF 2.0 and `.glb` loader and builder.
+//!
+//! Supports decoding both binary `.glb` containers ([`GltfDocument::from_glb`], [`load_glb`])
+//! and `.gltf` JSON assets ([`GltfDocument::from_gltf_slice`], [`GltfDocument::from_file`],
+//! [`load_file`]) with embedded base64 data URIs or relative external `.bin` buffers and images.
+//! Includes full accessor decoding (all component types, vector/matrix types, strides,
+//! normalization, and sparse accessors), PBR materials, embedded/external image decoding via
+//! `image`, scene node hierarchy transforms, skeletal skins, and keyframe animations.
+//!
+//! Also provides [`GlbBuilder`], [`GltfDocument::to_glb`], and [`write_glb`] for programmatically
+//! constructing spec-compliant `.glb` 2.0 assets.
+//!
+//! # Examples
+//!
+//! ```
+//! use gltf::{GlbBuilder, GltfDocument, GltfMaterial, GltfNode, GltfPrimitive};
+//!
+//! let mut builder = GlbBuilder::new();
+//! let mat = builder.add_material(GltfMaterial {
+//!     base_color_factor: [0.8, 0.2, 0.1, 1.0],
+//!     ..GltfMaterial::default()
+//! });
+//! let mesh = builder.add_primitive_mesh(
+//!     Some("Triangle".to_string()),
+//!     GltfPrimitive {
+//!         positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+//!         indices: vec![0, 1, 2],
+//!         material: Some(mat),
+//!         ..GltfPrimitive::default()
+//!     },
+//! );
+//! builder.add_node(GltfNode {
+//!     name: Some("Root".to_string()),
+//!     mesh: Some(mesh),
+//!     ..GltfNode::default()
+//! });
+//!
+//! let glb = builder.build().unwrap();
+//! let doc = GltfDocument::from_glb(&glb).unwrap();
+//! assert_eq!(doc.meshes.len(), 1);
+//! assert_eq!(doc.meshes[0].primitives[0].positions.len(), 3);
+//!
+//! let roundtrip = doc.to_glb().unwrap();
+//! assert_eq!(GltfDocument::from_glb(&roundtrip).unwrap(), doc);
+//! ```
+
+#![deny(missing_docs)]
+
+mod builder;
+mod parser;
+mod types;
+
+pub use builder::{GlbBuilder, write_glb};
+pub use parser::{load_file, load_glb, load_gltf_slice};
+pub use types::{
+    AlphaMode, AnimOutputs, AnimProperty, GltfAnimChannel, GltfAnimSampler, GltfAnimation,
+    GltfDocument, GltfError, GltfImage, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive, GltfScene,
+    GltfSkin, Interpolation, PrimitiveMode,
+};

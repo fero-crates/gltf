@@ -1,6 +1,6 @@
 //! glTF 2.0 JSON and GLB binary parser and accessor decoder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{
     alphabet,
@@ -904,7 +904,7 @@ fn parse_document(
     let scenes = parse_scenes(root)?;
     let default_scene = get_opt_usize(root, "scene")?;
 
-    Ok(GltfDocument {
+    let doc = GltfDocument {
         meshes,
         materials,
         images,
@@ -913,7 +913,179 @@ fn parse_document(
         animations,
         scenes,
         default_scene,
-    })
+    };
+    validate_document_indices(&doc, &ctx.texture_sources)?;
+    Ok(doc)
+}
+
+fn validate_document_indices(
+    doc: &GltfDocument,
+    texture_sources: &[Option<usize>],
+) -> Result<(), GltfError> {
+    for (tex_idx, src) in texture_sources.iter().enumerate() {
+        if let Some(img_idx) = *src {
+            if img_idx >= doc.images.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "texture {} references out-of-bounds image index {} (images: {})",
+                    tex_idx,
+                    img_idx,
+                    doc.images.len()
+                ),
+                ));
+            }
+        }
+    }
+
+    for (mesh_idx, mesh) in doc.meshes.iter().enumerate() {
+        for (prim_idx, prim) in mesh.primitives.iter().enumerate() {
+            if let Some(mat_idx) = prim.material {
+                if mat_idx >= doc.materials.len() {
+                    return Err(GltfError::InvalidData(
+                        format!(
+                        "mesh {} primitive {} references out-of-bounds material index {} (materials: {})",
+                        mesh_idx,
+                        prim_idx,
+                        mat_idx,
+                        doc.materials.len()
+                    ),
+                    ));
+                }
+            }
+        }
+    }
+
+    for (node_idx, node) in doc.nodes.iter().enumerate() {
+        if let Some(mesh_idx) = node.mesh {
+            if mesh_idx >= doc.meshes.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "node {} references out-of-bounds mesh index {} (meshes: {})",
+                    node_idx,
+                    mesh_idx,
+                    doc.meshes.len()
+                ),
+                ));
+            }
+        }
+        if let Some(skin_idx) = node.skin {
+            if skin_idx >= doc.skins.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "node {} references out-of-bounds skin index {} (skins: {})",
+                    node_idx,
+                    skin_idx,
+                    doc.skins.len()
+                ),
+                ));
+            }
+        }
+        for &child_idx in node.children.iter() {
+            if child_idx >= doc.nodes.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "node {} references out-of-bounds child node index {} (nodes: {})",
+                    node_idx,
+                    child_idx,
+                    doc.nodes.len()
+                ),
+                ));
+            }
+        }
+    }
+
+    for (skin_idx, skin) in doc.skins.iter().enumerate() {
+        for &joint_idx in skin.joints.iter() {
+            if joint_idx >= doc.nodes.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "skin {} references out-of-bounds joint node index {} (nodes: {})",
+                    skin_idx,
+                    joint_idx,
+                    doc.nodes.len()
+                ),
+                ));
+            }
+        }
+        if let Some(skel_idx) = skin.skeleton {
+            if skel_idx >= doc.nodes.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "skin {} references out-of-bounds skeleton node index {} (nodes: {})",
+                    skin_idx,
+                    skel_idx,
+                    doc.nodes.len()
+                ),
+                ));
+            }
+        }
+        if skin.inverse_bind_matrices.len() < skin.joints.len() {
+            return Err(GltfError::InvalidData(
+                format!(
+                "skin {} has {} inverseBindMatrices for {} joints",
+                skin_idx,
+                skin.inverse_bind_matrices.len(),
+                skin.joints.len()
+            ),
+            ));
+        }
+    }
+
+    for (anim_idx, anim) in doc.animations.iter().enumerate() {
+        for (chan_idx, ch) in anim.channels.iter().enumerate() {
+            if ch.sampler >= anim.samplers.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "animation {} channel {} references out-of-bounds sampler index {} (samplers: {})",
+                    anim_idx,
+                    chan_idx,
+                    ch.sampler,
+                    anim.samplers.len()
+                ),
+                ));
+            }
+            if ch.target_node >= doc.nodes.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "animation {} channel {} references out-of-bounds target node index {} (nodes: {})",
+                    anim_idx,
+                    chan_idx,
+                    ch.target_node,
+                    doc.nodes.len()
+                ),
+                ));
+            }
+        }
+    }
+
+    for (scene_idx, scene) in doc.scenes.iter().enumerate() {
+        for &node_idx in scene.nodes.iter() {
+            if node_idx >= doc.nodes.len() {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "scene {} references out-of-bounds node index {} (nodes: {})",
+                    scene_idx,
+                    node_idx,
+                    doc.nodes.len()
+                ),
+                ));
+            }
+        }
+    }
+
+    if let Some(def_scene) = doc.default_scene {
+        if def_scene >= doc.scenes.len() {
+            return Err(GltfError::InvalidData(
+                format!(
+                "default scene index {} out of bounds (scenes: {})",
+                def_scene,
+                doc.scenes.len()
+            ),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_buffers(
@@ -1461,10 +1633,92 @@ fn load_uri_bytes(uri: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, GltfErr
         ),
         )
     })?;
+    let full_path = resolve_external_uri_path(uri, dir)?;
+    Ok(std::fs::read(&full_path)?)
+}
+
+fn resolve_external_uri_path(uri: &str, base_dir: &Path) -> Result<PathBuf, GltfError> {
     let decoded_name = String::from_utf8(percent_decode(uri))
         .map_err(|_| GltfError::InvalidData(format!("invalid UTF-8 in URI '{}'", uri)))?;
-    let full_path = dir.join(decoded_name);
-    Ok(std::fs::read(&full_path)?)
+    let bytes = decoded_name.as_bytes();
+    if bytes.is_empty() || bytes.iter().any(|&b| b == 0) {
+        return Err(GltfError::InvalidData(
+            format!(
+            "invalid external URI '{}'",
+            uri
+        ),
+        ));
+    }
+    if decoded_name.contains("://") {
+        return Err(GltfError::InvalidData(
+            format!(
+            "unsupported scheme in external URI '{}'",
+            uri
+        ),
+        ));
+    }
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+        return Err(GltfError::InvalidData(
+            format!(
+            "external URI '{}' must be a relative path",
+            uri
+        ),
+        ));
+    }
+    if bytes.len() >= 2 && matches!(bytes[0], b'a'..=b'z' | b'A'..=b'Z') && bytes[1] == b':' {
+        return Err(GltfError::InvalidData(
+            format!(
+            "external URI '{}' must not contain a drive prefix",
+            uri
+        ),
+        ));
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' || b == b'\\' {
+            let seg = &decoded_name[seg_start..i];
+            if seg == ".." {
+                return Err(GltfError::InvalidData(
+                    format!(
+                    "external URI '{}' must not traverse parent directories",
+                    uri
+                ),
+                ));
+            }
+            if !seg.is_empty() && seg != "." {
+                segments.push(seg);
+            }
+            seg_start = i + 1;
+        }
+    }
+    let last_seg = &decoded_name[seg_start..];
+    if last_seg == ".." {
+        return Err(GltfError::InvalidData(
+            format!(
+            "external URI '{}' must not traverse parent directories",
+            uri
+        ),
+        ));
+    }
+    if !last_seg.is_empty() && last_seg != "." {
+        segments.push(last_seg);
+    }
+    if segments.is_empty() {
+        return Err(GltfError::InvalidData(
+            format!(
+            "external URI '{}' does not resolve to a file",
+            uri
+        ),
+        ));
+    }
+
+    let mut full_path = base_dir.join(segments[0]);
+    for seg in segments[1..].iter() {
+        full_path = full_path.join(seg);
+    }
+    Ok(full_path)
 }
 
 fn percent_decode(s: &str) -> Vec<u8> {
@@ -1621,6 +1875,139 @@ fn req_f32(v: &Value, key: &str) -> Result<f32, GltfError> {
     v.as_f64()
         .map(|x| x as f32)
         .ok_or_else(|| GltfError::Json(format!("element of '{}' must be a number", key)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{load_gltf_slice, percent_decode, resolve_external_uri_path};
+    use crate::types::GltfError;
+
+    #[test]
+    fn resolve_external_uri_path_accepts_relative_and_rejects_traversal() {
+        let base = Path::new("/tmp/assets");
+
+        assert_eq!(
+            resolve_external_uri_path("mesh.bin", base).unwrap(),
+            base.join("mesh.bin")
+        );
+        assert_eq!(
+            resolve_external_uri_path("./textures/albedo%20map.png", base).unwrap(),
+            base.join("textures").join("albedo map.png")
+        );
+        assert_eq!(
+            resolve_external_uri_path("..hidden/mesh.bin", base).unwrap(),
+            base.join("..hidden").join("mesh.bin")
+        );
+
+        let rejected = [
+            "",
+            ".",
+            "./.",
+            "/etc/passwd",
+            "\\Windows\\System32\\cmd.exe",
+            "C:/secret.bin",
+            "C:\\secret.bin",
+            "C:secret.bin",
+            "../secret.bin",
+            "sub/../../secret.bin",
+            "sub\\..\\secret.bin",
+            "%2e%2e/secret.bin",
+            "sub%2f..%2f..%2fsecret.bin",
+            "file:///etc/passwd",
+            "http://example.com/mesh.bin",
+            "mesh%00.bin",
+        ];
+        for uri in rejected.iter() {
+            let res = resolve_external_uri_path(uri, base);
+            assert!(
+                matches!(res, Err(GltfError::InvalidData(_))),
+                "expected URI '{}' to be rejected, got {:?}",
+                uri,
+                res
+            );
+        }
+    }
+
+    #[test]
+    fn percent_decode_handles_hex_and_invalid_escapes() {
+        assert_eq!(percent_decode("hello%20world%21"), b"hello world!");
+        assert_eq!(percent_decode("%zz%2"), b"%zz%2");
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_cross_reference_indices() {
+        let cases: [(&str, &str); 11] = [
+            // textures[].source out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"textures":[{"source":0}]}"#,
+                "image index",
+            ),
+            // primitive.material out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{},"material":0}]}]}"#,
+                "material index",
+            ),
+            // node.mesh out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"nodes":[{"mesh":0}]}"#,
+                "mesh index",
+            ),
+            // node.skin out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"nodes":[{"skin":0}]}"#,
+                "skin index",
+            ),
+            // node.children out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"nodes":[{"children":[1]}]}"#,
+                "child node index",
+            ),
+            // skin.joints out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"skins":[{"joints":[0]}]}"#,
+                "joint node index",
+            ),
+            // skin.skeleton out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"nodes":[{}],"skins":[{"joints":[0],"skeleton":2}]}"#,
+                "skeleton node index",
+            ),
+            // animation channel.sampler out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"nodes":[{}],"animations":[{"samplers":[],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]}"#,
+                "sampler index",
+            ),
+            // animation channel.target_node out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAA==","byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"SCALAR"}],"animations":[{"samplers":[{"input":0,"output":0}],"channels":[{"sampler":0,"target":{"node":5,"path":"weights"}}]}]}"#,
+                "target node index",
+            ),
+            // scene.nodes out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}]}"#,
+                "scene 0 references out-of-bounds node index",
+            ),
+            // default_scene out of bounds
+            (
+                r#"{"asset":{"version":"2.0"},"scene":0}"#,
+                "default scene index",
+            ),
+        ];
+
+        for (i, &(raw, expected)) in cases.iter().enumerate() {
+            let err = load_gltf_slice(raw.as_bytes()).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, GltfError::InvalidData(_)) && msg.contains(expected),
+                "case {} expected InvalidData containing '{}', got {:?}",
+                i,
+                expected,
+                err
+            );
+        }
+    }
 }
 
 #[cfg(test)]

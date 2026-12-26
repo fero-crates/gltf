@@ -1,5 +1,11 @@
 //! Comprehensive integration tests for the `gltf` crate.
 
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
+
 use base64::prelude::*;
 use gltf::{
     AlphaMode, AnimOutputs, AnimProperty, GlbBuilder, GltfAnimChannel, GltfAnimSampler,
@@ -9,6 +15,19 @@ use gltf::{
 };
 use image::{ColorType, Image, ImageFormat};
 use math::{Mat4, Quat, Vec3};
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let dir = std::env::temp_dir().join(format!("{}_{}_{}_{}", prefix, pid, nanos, seq));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 #[test]
 fn glb_roundtrip_full_mesh_and_write_glb() {
@@ -662,8 +681,7 @@ fn accessor_decoding_all_component_types_stride_normalized_and_sparse() {
 
 #[test]
 fn load_file_external_gltf_and_glb() {
-    let dir = std::env::temp_dir().join("fero_gltf_test_external");
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = unique_temp_dir("fero_gltf_test_external");
 
     // 1. Write external .bin (3 f32 VEC3 positions)
     let mut bin = Vec::new();
@@ -780,4 +798,74 @@ fn error_handling_and_display() {
     b.add_image(&img).unwrap();
     let d = load_glb(&b.build().unwrap()).unwrap();
     assert_eq!(d.images[0], img);
+}
+
+#[test]
+fn rejects_external_uri_path_traversal_and_invalid_indices() {
+    let dir = unique_temp_dir("fero_gltf_test_security");
+
+    let traversal_gltf = r#"{
+      "asset": { "version": "2.0" },
+      "buffers": [{ "uri": "../secret.bin", "byteLength": 4 }]
+    }"#;
+    let traversal_path = dir.join("traversal.gltf");
+    std::fs::write(&traversal_path, traversal_gltf.as_bytes()).unwrap();
+    let err = GltfDocument::from_file(&traversal_path).unwrap_err();
+    assert!(matches!(err, GltfError::InvalidData(_)));
+
+    let abs_gltf = r#"{
+      "asset": { "version": "2.0" },
+      "buffers": [{ "uri": "/etc/passwd", "byteLength": 4 }]
+    }"#;
+    let abs_path = dir.join("abs.gltf");
+    std::fs::write(&abs_path, abs_gltf.as_bytes()).unwrap();
+    let err2 = GltfDocument::from_file(&abs_path).unwrap_err();
+    assert!(matches!(err2, GltfError::InvalidData(_)));
+
+    let encoded_traversal_gltf = r#"{
+      "asset": { "version": "2.0" },
+      "images": [{ "uri": "%2e%2e/secret.png" }]
+    }"#;
+    let enc_path = dir.join("encoded.gltf");
+    std::fs::write(&enc_path, encoded_traversal_gltf.as_bytes()).unwrap();
+    let err3 = GltfDocument::from_file(&enc_path).unwrap_err();
+    assert!(matches!(err3, GltfError::InvalidData(_)));
+
+    // Out-of-bounds default scene & node references
+    let bad_refs = br#"{"asset":{"version":"2.0"},"nodes":[{"mesh":0}],"scene":1}"#;
+    assert!(matches!(
+        GltfDocument::from_gltf_slice(bad_refs),
+        Err(GltfError::InvalidData(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scalar_morph_weight_sampler_roundtrip() {
+    let mut builder = GlbBuilder::new();
+    let node_idx = builder.add_node(GltfNode {
+        name: Some("MorphTarget".to_string()),
+        ..GltfNode::default()
+    });
+    builder.add_animation(GltfAnimation {
+        name: Some("Blink".to_string()),
+        samplers: vec![GltfAnimSampler {
+            interpolation: Interpolation::Linear,
+            inputs: vec![0.0, 0.5, 1.0],
+            outputs: AnimOutputs::Scalar(vec![0.0, 1.0, 0.0]),
+        }],
+        channels: vec![GltfAnimChannel {
+            sampler: 0,
+            target_node: node_idx,
+            property: AnimProperty::Weights,
+        }],
+    });
+
+    let glb = builder.build().unwrap();
+    let doc = GltfDocument::from_glb(&glb).unwrap();
+    let sampler = &doc.animations[0].samplers[0];
+    assert!((sampler.sample_scalar(0.25).unwrap() - 0.5).abs() < 1e-6);
+    assert!((sampler.sample_scalar(0.5).unwrap() - 1.0).abs() < 1e-6);
+    assert!((sampler.sample_scalar(0.75).unwrap() - 0.5).abs() < 1e-6);
 }

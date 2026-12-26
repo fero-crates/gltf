@@ -1,43 +1,35 @@
 //! Core data types and error definitions for glTF 2.0 documents.
 
-use std::{fmt, path::Path};
+use std::path::Path;
 
+use errors::Error;
 use math::{Mat4, Quat, Vec3};
 
 /// Error returned when loading, decoding, or building a glTF 2.0 / GLB asset.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum GltfError {
     /// Invalid or truncated GLB binary header.
+    #[error("gltf invalid header: {0}")]
     InvalidHeader(String),
     /// Malformed or out-of-bounds GLB chunk.
+    #[error("gltf invalid chunk: {0}")]
     InvalidChunk(String),
     /// Invalid JSON syntax or glTF 2.0 schema violation.
+    #[error("gltf json error: {0}")]
     Json(String),
     /// Invalid buffer, bufferView, accessor, index, attribute, or URI data.
+    #[error("gltf invalid data: {0}")]
     InvalidData(String),
     /// Valid syntax but an unsupported glTF 2.0 feature or format.
+    #[error("gltf unsupported: {0}")]
     Unsupported(String),
     /// Failed to decode or encode an embedded or external image.
+    #[error("gltf image error: {0}")]
     Image(String),
     /// Filesystem I/O failure while reading a `.gltf`, `.glb`, or external resource.
+    #[error("gltf io error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for GltfError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            GltfError::InvalidHeader(msg) => write!(f, "gltf invalid header: {}", msg),
-            GltfError::InvalidChunk(msg) => write!(f, "gltf invalid chunk: {}", msg),
-            GltfError::Json(msg) => write!(f, "gltf json error: {}", msg),
-            GltfError::InvalidData(msg) => write!(f, "gltf invalid data: {}", msg),
-            GltfError::Unsupported(msg) => write!(f, "gltf unsupported: {}", msg),
-            GltfError::Image(msg) => write!(f, "gltf image error: {}", msg),
-            GltfError::Io(msg) => write!(f, "gltf io error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for GltfError {}
 
 impl From<std::io::Error> for GltfError {
     fn from(err: std::io::Error) -> GltfError {

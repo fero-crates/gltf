@@ -1,6 +1,6 @@
 [package]
 name = "gltf"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pure-Fero glTF 2.0 and GLB loader and builder"
 license = "MIT"
 repository = "https://github.com/fero-crates/gltf"
@@ -9,6 +9,7 @@ categories = ["graphics", "encoding", "parser-implementations"]
 keywords = ["gltf", "glb", "3d", "mesh", "pbr"]
 
 [dependencies]
+errors = "0.1"
 math = "0.2.1"
 json = "0.1"
 image = "0.3.0"

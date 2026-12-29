@@ -869,3 +869,91 @@ fn scalar_morph_weight_sampler_roundtrip() {
     assert!((sampler.sample_scalar(0.5).unwrap() - 1.0).abs() < 1e-6);
     assert!((sampler.sample_scalar(0.75).unwrap() - 0.5).abs() < 1e-6);
 }
+
+const HEAD: &str = r#""asset":{"version":"2.0"}"#;
+
+#[test]
+fn small_documents_cannot_ask_for_much_memory() {
+    use gltf::{LoadOptions, load_with_options};
+
+    let doc = |count: &str, prims: usize| {
+        let prim = r#"{"attributes":{"POSITION":0}}"#;
+        format!(
+            r#"{{{},"accessors":[{{"componentType":5126,"type":"VEC3","count":{}}}],"meshes":[{{"primitives":[{}]}}]}}"#,
+            HEAD,
+            count,
+            vec![prim; prims].join(",")
+        )
+    };
+    for (count, prims) in [
+        ("2000000000000000000", 1),
+        ("100000000", 1),
+        ("1000000", 100),
+    ] {
+        let err = load_gltf_slice(doc(count, prims).as_bytes()).unwrap_err();
+        assert!(matches!(err, GltfError::InvalidData(_)), "{}", err);
+    }
+    let small = doc("1000", 2);
+    let limit = |n: u64| LoadOptions::new().max_decoded_bytes(n);
+    assert!(load_with_options(small.as_bytes(), None, &limit(24000)).is_ok());
+    assert!(load_with_options(small.as_bytes(), None, &limit(23999)).is_err());
+}
+
+#[test]
+fn deep_node_chains_do_not_use_the_stack() {
+    let n = 100000;
+    let nodes: Vec<GltfNode> = (0..n)
+        .map(|i| GltfNode {
+            children: if i + 1 < n { vec![i + 1] } else { vec![] },
+            translation: [1.0, 0.0, 0.0],
+            ..GltfNode::default()
+        })
+        .collect();
+    let doc = GltfDocument {
+        nodes,
+        ..GltfDocument::default()
+    };
+    let world = doc.world_transforms();
+    assert_eq!(world[n - 1].to_cols_array()[12], n as f32);
+}
+
+#[test]
+fn required_extensions_and_textures_without_source() {
+    use gltf::{LoadOptions, load_with_options};
+
+    let doc = |required: &str| {
+        format!(
+            r#"{{{},"extensionsRequired":["{}"],"textures":[{{"extensions":{{"KHR_texture_basisu":{{"source":0}}}}}}],"materials":[{{"normalTexture":{{"index":0}}}}]}}"#,
+            HEAD, required
+        )
+    };
+    let draco = doc("KHR_draco_mesh_compression");
+    let err = load_gltf_slice(draco.as_bytes()).unwrap_err();
+    assert!(matches!(err, GltfError::Unsupported(_)));
+    assert!(err.to_string().contains("KHR_draco_mesh_compression"));
+    let anyway = LoadOptions::new().allow_unsupported_extensions(true);
+    assert!(load_with_options(draco.as_bytes(), None, &anyway).is_ok());
+
+    let quantized = load_gltf_slice(doc("KHR_mesh_quantization").as_bytes()).unwrap();
+    assert_eq!(quantized.materials[0].normal_tex, None);
+}
+
+#[test]
+fn weights_of_several_morph_targets() {
+    let mut sampler = GltfAnimSampler {
+        interpolation: Interpolation::Linear,
+        inputs: vec![0.0, 1.0],
+        outputs: AnimOutputs::Scalar(vec![0.0, 10.0, 1.0, 20.0]),
+    };
+    assert_eq!(sampler.sample_weights(0.5), Some(vec![0.5, 15.0]));
+    assert_eq!(sampler.sample_weights(1.0), Some(vec![1.0, 20.0]));
+    assert_eq!(sampler.sample_scalar(0.5), None);
+    sampler.interpolation = Interpolation::Step;
+    assert_eq!(sampler.sample_weights(0.5), Some(vec![0.0, 10.0]));
+    // In-tangents, values, out-tangents; each for both targets
+    sampler.interpolation = Interpolation::CubicSpline;
+    sampler.outputs =
+        AnimOutputs::Scalar(vec![0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 0.0, 6.0, 8.0, 0.0, 0.0]);
+    assert_eq!(sampler.sample_weights(0.0), Some(vec![2.0, 4.0]));
+    assert_eq!(sampler.sample_weights(0.5), Some(vec![4.0, 6.0]));
+}

@@ -1,6 +1,9 @@
 //! glTF 2.0 JSON and GLB binary parser and accessor decoder.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+};
 
 use base64::{
     alphabet,
@@ -28,15 +31,65 @@ const COMP_USHORT: u64 = 5123;
 const COMP_UINT: u64 = 5125;
 const COMP_FLOAT: u64 = 5126;
 
+/// Extensions that may be required because the parser handles them.
+const SUPPORTED_EXTENSIONS: [&str; 2] = ["EXT_texture_webp", "KHR_mesh_quantization"];
+
+/// Decoded data allowed beyond what the size of the file explains (see [`LoadOptions`]).
+const EXTRA_GEOMETRY_BYTES: u64 = 1 << 30;
+const EXTRA_IMAGE_BYTES: u64 = 4 << 30;
+
+/// Settings for [`load_with_options`].
+///
+/// # Examples
+///
+/// ```
+/// use gltf::{GlbBuilder, LoadOptions, load_with_options};
+///
+/// let glb = GlbBuilder::new().build().unwrap();
+/// let options = LoadOptions::new().max_decoded_bytes(64 << 20);
+/// assert!(load_with_options(&glb, None, &options).is_ok());
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct LoadOptions {
+    max_decoded_bytes: Option<u64>,
+    allow_unsupported_extensions: bool,
+}
+
+impl LoadOptions {
+    /// The settings of the other `load` functions.
+    pub fn new() -> LoadOptions {
+        LoadOptions::default()
+    }
+
+    /// Sets how many bytes the decoded vertices, indices and keyframes may take, and the same
+    /// again for the decoded images.
+    ///
+    /// Accessors need no data of their own and can be named any number of times, so a small file
+    /// could ask for any amount. By default the vertices may take 1 GiB plus 16 times the size of
+    /// the buffers, and the images 4 GiB plus 64 times their encoded size.
+    pub fn max_decoded_bytes(mut self, bytes: u64) -> LoadOptions {
+        self.max_decoded_bytes = Some(bytes);
+        self
+    }
+
+    /// Loads documents that require an extension this crate does not know (default `false`).
+    /// Their contents are then wrong or missing in some way: vertices compressed with Draco, for
+    /// example, are all zero.
+    pub fn allow_unsupported_extensions(mut self, allow: bool) -> LoadOptions {
+        self.allow_unsupported_extensions = allow;
+        self
+    }
+}
+
 /// Loads a glTF 2.0 document from a `.glb` binary buffer in memory.
 pub fn load_glb(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
-    load_glb_with_base(bytes, None)
+    load_glb_with_base(bytes, None, &LoadOptions::new())
 }
 
 /// Loads a glTF 2.0 document from raw `.gltf` JSON bytes in memory (supporting embedded data URIs).
 pub fn load_gltf_slice(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
     let root: Value = json::from_slice(bytes)?;
-    parse_document(&root, None, None)
+    parse_document(&root, None, None, &LoadOptions::new())
 }
 
 /// Loads a glTF 2.0 document from a `.glb` or `.gltf` file on disk.
@@ -45,16 +98,31 @@ pub fn load_gltf_slice(bytes: &[u8]) -> Result<GltfDocument, GltfError> {
 /// against the parent directory of `path`.
 pub fn load_file(path: &Path) -> Result<GltfDocument, GltfError> {
     let bytes = std::fs::read(path)?;
-    let base_dir = path.parent();
-    if bytes.len() >= 4 && read_u32_le(&bytes, 0) == GLB_MAGIC {
-        load_glb_with_base(&bytes, base_dir)
+    load_with_options(&bytes, path.parent(), &LoadOptions::new())
+}
+
+/// Loads the bytes of a `.glb` or `.gltf` file with other settings than the default ones.
+///
+/// Relative URIs of external buffers and images are resolved against `base_dir`; without it they
+/// are an error.
+pub fn load_with_options(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    options: &LoadOptions,
+) -> Result<GltfDocument, GltfError> {
+    if bytes.len() >= 4 && read_u32_le(bytes, 0) == GLB_MAGIC {
+        load_glb_with_base(bytes, base_dir, options)
     } else {
-        let root: Value = json::from_slice(&bytes)?;
-        parse_document(&root, None, base_dir)
+        let root: Value = json::from_slice(bytes)?;
+        parse_document(&root, None, base_dir, options)
     }
 }
 
-fn load_glb_with_base(bytes: &[u8], base_dir: Option<&Path>) -> Result<GltfDocument, GltfError> {
+fn load_glb_with_base(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    options: &LoadOptions,
+) -> Result<GltfDocument, GltfError> {
     if bytes.len() < 12 {
         return Err(GltfError::InvalidHeader(
             format!(
@@ -141,7 +209,7 @@ fn load_glb_with_base(bytes: &[u8], base_dir: Option<&Path>) -> Result<GltfDocum
     let json_bytes = json_chunk
         .ok_or_else(|| GltfError::InvalidChunk("missing required JSON chunk".to_string()))?;
     let root: Value = json::from_slice(json_bytes)?;
-    parse_document(&root, bin_chunk, base_dir)
+    parse_document(&root, bin_chunk, base_dir, options)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -271,9 +339,56 @@ struct ParseContext {
     buffer_views: Vec<BufferViewDef>,
     accessors: Vec<AccessorDef>,
     texture_sources: Vec<Option<usize>>,
+    /// Bytes that accessors may still take when decoded.
+    budget: Cell<u64>,
 }
 
 impl ParseContext {
+    /// Checks that the data of `acc` is there and takes its decoded size from the budget, before
+    /// anything is allocated for it. Returns the bufferView and the stride, or `None` for an
+    /// accessor that is all zero apart from its sparse part.
+    fn open_accessor(
+        &self,
+        acc: &AccessorDef,
+        elem_size: usize,
+        decoded_size: usize,
+    ) -> Result<Option<(&[u8], usize)>, GltfError> {
+        let mut view = None;
+        if let Some(view_idx) = acc.buffer_view {
+            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
+                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
+            })?;
+            let bytes = self.slice_view(view_idx)?;
+            let stride = match bv.byte_stride {
+                Some(s) if s > 0 => {
+                    if s < elem_size {
+                        return Err(GltfError::InvalidData(
+                            format!(
+                            "bufferView byteStride {} smaller than element size {}",
+                            s, elem_size
+                        ),
+                        ));
+                    }
+                    s
+                }
+                _ => elem_size,
+            };
+            validate_accessor_bounds(bytes.len(), acc.byte_offset, acc.count, stride, elem_size)?;
+            view = Some((bytes, stride));
+        }
+        let need = (acc.count as u64).saturating_mul(decoded_size as u64);
+        let Some(left) = self.budget.get().checked_sub(need) else {
+            return Err(GltfError::InvalidData(
+                format!(
+                "decoding the accessors needs more memory than allowed (an accessor has {} elements)",
+                acc.count
+            ),
+            ));
+        };
+        self.budget.set(left);
+        Ok(view)
+    }
+
     fn slice_view(&self, view_idx: usize) -> Result<&[u8], GltfError> {
         let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
             GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
@@ -305,13 +420,12 @@ impl ParseContext {
         })
     }
 
-    fn resolve_texture_image(&self, tex_idx: usize) -> Result<usize, GltfError> {
+    /// The image of a texture. `None` when only an unknown extension gives one.
+    fn resolve_texture_image(&self, tex_idx: usize) -> Result<Option<usize>, GltfError> {
         let src = self.texture_sources.get(tex_idx).ok_or_else(|| {
             GltfError::InvalidData(format!("texture index {} out of bounds", tex_idx))
         })?;
-        src.ok_or_else(|| {
-            GltfError::InvalidData(format!("texture {} has no image source", tex_idx))
-        })
+        Ok(*src)
     }
 
     fn read_accessor_f32_flat(
@@ -321,39 +435,11 @@ impl ParseContext {
         let acc = self.get_accessor(acc_idx)?;
         let comp_sz = component_size(acc.component_type)?;
         let n_comp = acc.elem_type.components();
-        let total = acc
-            .count
-            .checked_mul(n_comp)
-            .ok_or_else(|| GltfError::InvalidData("accessor element count overflow".to_string()))?;
-        let mut out = vec![0.0f32; total];
+        let elem_sz = acc.elem_type.tight_element_size(comp_sz);
+        let view = self.open_accessor(acc, elem_sz, n_comp * 4)?;
+        let mut out = vec![0.0f32; acc.count * n_comp];
 
-        if let Some(view_idx) = acc.buffer_view {
-            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
-                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
-            })?;
-            let view_bytes = self.slice_view(view_idx)?;
-            let elem_sz = acc.elem_type.tight_element_size(comp_sz);
-            let stride = match bv.byte_stride {
-                Some(s) if s > 0 => {
-                    if s < elem_sz {
-                        return Err(GltfError::InvalidData(
-                            format!(
-                            "bufferView byteStride {} smaller than element size {}",
-                            s, elem_sz
-                        ),
-                        ));
-                    }
-                    s
-                }
-                _ => elem_sz,
-            };
-            validate_accessor_bounds(
-                view_bytes.len(),
-                acc.byte_offset,
-                acc.count,
-                stride,
-                elem_sz,
-            )?;
+        if let Some((view_bytes, stride)) = view {
             for i in 0..acc.count {
                 let elem_base = acc.byte_offset + i * stride;
                 for c in 0..n_comp {
@@ -368,7 +454,6 @@ impl ParseContext {
             let idx_bytes = self.slice_view(sp.indices_buffer_view)?;
             let val_bytes = self.slice_view(sp.values_buffer_view)?;
             let idx_sz = component_size(sp.indices_component_type)?;
-            let elem_sz = acc.elem_type.tight_element_size(comp_sz);
             validate_accessor_bounds(
                 idx_bytes.len(),
                 sp.indices_byte_offset,
@@ -418,34 +503,10 @@ impl ParseContext {
             ));
         }
         let comp_sz = component_size(acc.component_type)?;
+        let view = self.open_accessor(acc, comp_sz, 4)?;
         let mut out = vec![0u32; acc.count];
 
-        if let Some(view_idx) = acc.buffer_view {
-            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
-                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
-            })?;
-            let view_bytes = self.slice_view(view_idx)?;
-            let stride = match bv.byte_stride {
-                Some(s) if s > 0 => {
-                    if s < comp_sz {
-                        return Err(GltfError::InvalidData(
-                            format!(
-                            "bufferView byteStride {} smaller than component size {}",
-                            s, comp_sz
-                        ),
-                        ));
-                    }
-                    s
-                }
-                _ => comp_sz,
-            };
-            validate_accessor_bounds(
-                view_bytes.len(),
-                acc.byte_offset,
-                acc.count,
-                stride,
-                comp_sz,
-            )?;
+        if let Some((view_bytes, stride)) = view {
             for i in 0..acc.count {
                 let off = acc.byte_offset + i * stride;
                 out[i] = decode_component_u32(view_bytes, off, acc.component_type)?;
@@ -507,34 +568,10 @@ impl ParseContext {
         }
         let comp_sz = component_size(acc.component_type)?;
         let elem_sz = 4 * comp_sz;
+        let view = self.open_accessor(acc, elem_sz, 8)?;
         let mut out = vec![[0u16; 4]; acc.count];
 
-        if let Some(view_idx) = acc.buffer_view {
-            let bv = self.buffer_views.get(view_idx).ok_or_else(|| {
-                GltfError::InvalidData(format!("bufferView index {} out of bounds", view_idx))
-            })?;
-            let view_bytes = self.slice_view(view_idx)?;
-            let stride = match bv.byte_stride {
-                Some(s) if s > 0 => {
-                    if s < elem_sz {
-                        return Err(GltfError::InvalidData(
-                            format!(
-                            "bufferView byteStride {} smaller than element size {}",
-                            s, elem_sz
-                        ),
-                        ));
-                    }
-                    s
-                }
-                _ => elem_sz,
-            };
-            validate_accessor_bounds(
-                view_bytes.len(),
-                acc.byte_offset,
-                acc.count,
-                stride,
-                elem_sz,
-            )?;
+        if let Some((view_bytes, stride)) = view {
             for i in 0..acc.count {
                 let base = acc.byte_offset + i * stride;
                 out[i] = [
@@ -862,6 +899,7 @@ fn parse_document(
     root: &Value,
     bin_chunk: Option<&[u8]>,
     base_dir: Option<&Path>,
+    options: &LoadOptions,
 ) -> Result<GltfDocument, GltfError> {
     if !root.is_object() {
         return Err(GltfError::Json(
@@ -883,7 +921,28 @@ fn parse_document(
         ));
     }
 
+    if !options.allow_unsupported_extensions {
+        for ext in get_opt_array(root, "extensionsRequired")?
+            .into_iter()
+            .flatten()
+        {
+            let name = ext.as_str().unwrap_or("");
+            if !SUPPORTED_EXTENSIONS.contains(&name) {
+                return Err(GltfError::Unsupported(
+                    format!(
+                    "the document requires the extension '{}'",
+                    name
+                ),
+                ));
+            }
+        }
+    }
+
     let buffers = parse_buffers(root, bin_chunk, base_dir)?;
+    let buffer_bytes: u64 = buffers.iter().map(|b| b.len() as u64).sum();
+    let budget = options
+        .max_decoded_bytes
+        .unwrap_or(EXTRA_GEOMETRY_BYTES + buffer_bytes * 16);
     let buffer_views = parse_buffer_views(root)?;
     let accessors = parse_accessors(root)?;
     let texture_sources = parse_texture_sources(root)?;
@@ -893,9 +952,10 @@ fn parse_document(
         buffer_views,
         accessors,
         texture_sources,
+        budget: Cell::new(budget),
     };
 
-    let images = parse_images(root, &ctx, base_dir)?;
+    let images = parse_images(root, &ctx, base_dir, options.max_decoded_bytes)?;
     let materials = parse_materials(root, &ctx)?;
     let meshes = parse_meshes(root, &ctx)?;
     let nodes = parse_nodes(root)?;
@@ -1247,8 +1307,11 @@ fn parse_images(
     root: &Value,
     ctx: &ParseContext,
     base_dir: Option<&Path>,
+    max_bytes: Option<u64>,
 ) -> Result<Vec<GltfImage>, GltfError> {
     let mut out = Vec::new();
+    let mut encoded_bytes = 0u64;
+    let mut decoded_bytes = 0u64;
     let Some(arr) = get_opt_array(root, "images")? else {
         return Ok(out);
     };
@@ -1269,6 +1332,13 @@ fn parse_images(
         };
 
         let decoded = decode_image_bytes(&raw_bytes, mime_type)?;
+        encoded_bytes += raw_bytes.len() as u64;
+        decoded_bytes += decoded.width() as u64 * decoded.height() as u64 * 4;
+        if decoded_bytes > max_bytes.unwrap_or(EXTRA_IMAGE_BYTES + encoded_bytes * 64) {
+            return Err(GltfError::Image(
+                "decoding the images needs more memory than allowed".to_string(),
+            ));
+        }
         let rgba_img = decoded.to_rgba8();
         out.push(GltfImage {
             name,
@@ -1320,31 +1390,31 @@ fn parse_materials(root: &Value, ctx: &ParseContext) -> Result<Vec<GltfMaterial>
             }
             if let Some(tex) = pbr.get("baseColorTexture") {
                 let tex_idx = get_req_usize(tex, "index")?;
-                mat.base_color_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+                mat.base_color_tex = ctx.resolve_texture_image(tex_idx)?;
             }
             if let Some(tex) = pbr.get("metallicRoughnessTexture") {
                 let tex_idx = get_req_usize(tex, "index")?;
-                mat.metallic_roughness_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+                mat.metallic_roughness_tex = ctx.resolve_texture_image(tex_idx)?;
             }
         }
 
         if let Some(normal) = item.get("normalTexture") {
             let tex_idx = get_req_usize(normal, "index")?;
-            mat.normal_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            mat.normal_tex = ctx.resolve_texture_image(tex_idx)?;
             if let Some(scale) = get_opt_f32(normal, "scale")? {
                 mat.normal_scale = scale;
             }
         }
         if let Some(occ) = item.get("occlusionTexture") {
             let tex_idx = get_req_usize(occ, "index")?;
-            mat.occlusion_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            mat.occlusion_tex = ctx.resolve_texture_image(tex_idx)?;
             if let Some(strength) = get_opt_f32(occ, "strength")? {
                 mat.occlusion_strength = strength;
             }
         }
         if let Some(emissive) = item.get("emissiveTexture") {
             let tex_idx = get_req_usize(emissive, "index")?;
-            mat.emissive_tex = Some(ctx.resolve_texture_image(tex_idx)?);
+            mat.emissive_tex = ctx.resolve_texture_image(tex_idx)?;
         }
         if let Some(ef) = get_opt_f32_array3(item, "emissiveFactor")? {
             mat.emissive_factor = ef;

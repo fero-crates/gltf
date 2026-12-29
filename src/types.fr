@@ -252,33 +252,33 @@ impl GltfDocument {
         let mut visited = vec![false; n];
         for i in 0..n {
             if !has_parent[i] && !visited[i] {
-                self.compute_world_recursive(i, Mat4::IDENTITY, &mut world, &mut visited);
+                self.compute_world_from(i, &mut world, &mut visited);
             }
         }
         // Visit any nodes in disconnected cycles so every slot gets a valid transform.
         for i in 0..n {
             if !visited[i] {
-                self.compute_world_recursive(i, Mat4::IDENTITY, &mut world, &mut visited);
+                self.compute_world_from(i, &mut world, &mut visited);
             }
         }
         world
     }
 
-    fn compute_world_recursive(
-        &self,
-        node_idx: usize,
-        parent_world: Mat4,
-        world: &mut [Mat4],
-        visited: &mut [bool],
-    ) {
-        if node_idx >= self.nodes.len() || visited[node_idx] {
-            return;
-        }
-        visited[node_idx] = true;
-        let current = parent_world * self.nodes[node_idx].local_matrix();
-        world[node_idx] = current;
-        for &child in self.nodes[node_idx].children.iter() {
-            self.compute_world_recursive(child, current, world, visited);
+    /// Walks down from `root` with a stack of its own, so that the depth of the document does not
+    /// matter.
+    fn compute_world_from(&self, root: usize, world: &mut [Mat4], visited: &mut [bool]) {
+        let mut stack = vec![(root, Mat4::IDENTITY)];
+        while let Some((node_idx, parent_world)) = stack.pop() {
+            if node_idx >= self.nodes.len() || visited[node_idx] {
+                continue;
+            }
+            visited[node_idx] = true;
+            let node = &self.nodes[node_idx];
+            let current = parent_world * node.local_matrix();
+            world[node_idx] = current;
+            for &child in node.children.iter().rev() {
+                stack.push((child, current));
+            }
         }
     }
 }
@@ -558,7 +558,7 @@ pub enum AnimOutputs {
     /// For [`Interpolation::CubicSpline`], each keyframe consists of 3 consecutive entries:
     /// `[in_tangent, value, out_tangent]`.
     Quat(Vec<[f32; 4]>),
-    /// Scalar keyframes (`weights`).
+    /// Scalar keyframes (`weights`): for each key one value per morph target.
     Scalar(Vec<f32>),
 }
 
@@ -704,7 +704,8 @@ impl GltfAnimSampler {
         }
     }
 
-    /// Evaluates a scalar (`Weights`) sampler at `time` (clamped to the keyframe range).
+    /// Evaluates a scalar (`Weights`) sampler of a single morph target at `time` (clamped to the
+    /// keyframe range). `None` for several targets, see [`Self::sample_weights`].
     ///
     /// # Examples
     ///
@@ -719,52 +720,70 @@ impl GltfAnimSampler {
     /// assert_eq!(sampler.sample_scalar(1.0), Some(0.5));
     /// ```
     pub fn sample_scalar(&self, time: f32) -> Option<f32> {
+        match self.sample_weights(time)?.as_slice() {
+            [w] => Some(*w),
+            _ => None,
+        }
+    }
+
+    /// Evaluates a morph target (`Weights`) sampler at `time` (clamped to the keyframe range) and
+    /// returns the weight of each target.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use gltf::{AnimOutputs, GltfAnimSampler, Interpolation};
+    ///
+    /// let sampler = GltfAnimSampler {
+    ///     interpolation: Interpolation::Linear,
+    ///     inputs: vec![0.0, 1.0],
+    ///     outputs: AnimOutputs::Scalar(vec![0.0, 10.0, 1.0, 20.0]),
+    /// };
+    /// assert_eq!(sampler.sample_weights(0.5), Some(vec![0.5, 15.0]));
+    /// ```
+    pub fn sample_weights(&self, time: f32) -> Option<Vec<f32>> {
         let AnimOutputs::Scalar(values) = &self.outputs else {
             return None;
         };
         let n = self.inputs.len();
-        if n == 0 {
+        // A key holds all targets: their values, for cubic splines between the tangents.
+        let per_target = if self.interpolation == Interpolation::CubicSpline {
+            3
+        } else {
+            1
+        };
+        if n == 0 || values.is_empty() || values.len() % (n * per_target) != 0 {
             return None;
         }
-        let cubic = self.interpolation == Interpolation::CubicSpline;
-        let required = if cubic { n * 3 } else { n };
-        if values.len() < required {
-            return None;
-        }
+        let targets = values.len() / (n * per_target);
+        let group = |key: usize, part: usize| {
+            let start = (key * per_target + part) * targets;
+            &values[start..start + targets]
+        };
+        let value_part = per_target / 2;
         if n == 1 || time <= self.inputs[0] {
-            return Some(if cubic { values[1] } else { values[0] });
+            return Some(group(0, value_part).to_vec());
         }
         if time >= self.inputs[n - 1] {
-            return Some(if cubic {
-                values[(n - 1) * 3 + 1]
-            } else {
-                values[n - 1]
-            });
+            return Some(group(n - 1, value_part).to_vec());
         }
         let i = find_keyframe_index(&self.inputs, time);
-        match self.interpolation {
-            Interpolation::Step => Some(values[i]),
-            Interpolation::Linear => {
-                let t0 = self.inputs[i];
-                let t1 = self.inputs[i + 1];
-                let dt = t1 - t0;
-                let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
-                let a = values[i];
-                let b = values[i + 1];
-                Some(a + (b - a) * s)
-            }
+        let t0 = self.inputs[i];
+        let dt = self.inputs[i + 1] - t0;
+        let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
+        let v0 = group(i, value_part);
+        let v1 = group(i + 1, value_part);
+        Some(match self.interpolation {
+            Interpolation::Step => v0.to_vec(),
+            Interpolation::Linear => (0..targets).map(|k| v0[k] + (v1[k] - v0[k]) * s).collect(),
             Interpolation::CubicSpline => {
-                let t0 = self.inputs[i];
-                let t1 = self.inputs[i + 1];
-                let dt = t1 - t0;
-                let s = if dt > 0.0 { (time - t0) / dt } else { 0.0 };
-                let v0 = values[i * 3 + 1];
-                let b0 = values[i * 3 + 2];
-                let a1 = values[(i + 1) * 3];
-                let v1 = values[(i + 1) * 3 + 1];
-                Some(hermite(v0, b0, a1, v1, dt, s))
+                let b0 = group(i, 2);
+                let a1 = group(i + 1, 0);
+                (0..targets)
+                    .map(|k| hermite(v0[k], b0[k], a1[k], v1[k], dt, s))
+                    .collect()
             }
-        }
+        })
     }
 }
 

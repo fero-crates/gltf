@@ -7,6 +7,10 @@
 //! normalization, and sparse accessors), PBR materials, embedded/external image decoding via
 //! `image`, scene node hierarchy transforms, skeletal skins, and keyframe animations.
 //!
+//! A document that requires an extension the crate does not know (Draco compression, for example)
+//! is an error, and the memory for decoded data is bounded; see [`LoadOptions`]. Of the
+//! extensions, `EXT_texture_webp` (lossless) and `KHR_mesh_quantization` are read.
+//!
 //! Also provides [`GlbBuilder`], [`GltfDocument::to_glb`], and [`write_glb`] for programmatically
 //! constructing spec-compliant `.glb` 2.0 assets.
 //!
@@ -51,7 +55,7 @@ mod parser;
 mod types;
 
 pub use builder::{GlbBuilder, write_glb};
-pub use parser::{load_file, load_glb, load_gltf_slice};
+pub use parser::{LoadOptions, load_file, load_glb, load_gltf_slice, load_with_options};
 pub use types::{
     AlphaMode, AnimOutputs, AnimProperty, GltfAnimChannel, GltfAnimSampler, GltfAnimation,
     GltfDocument, GltfError, GltfImage, GltfMaterial, GltfMesh, GltfNode, GltfPrimitive, GltfScene,
